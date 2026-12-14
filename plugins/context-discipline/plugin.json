@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "context-discipline",
+  "displayName": "Context Discipline",
+  "version": "0.1.0",
+  "description": "Token-conscious guardrails for Antigravity CLI: read clamping, lean-reads + mdq, interactive choice pickers, /reuse hard freeze, and a 125k raw-token context ceiling.",
+  "author": {
+    "name": "Ankit Gaur",
+    "url": "https://github.com/ankitg12"
+  },
+  "repository": "https://github.com/ankitg12/agy-extensions",
+  "license": "MIT",
+  "keywords": ["context", "tokens", "hooks", "guardrails", "reuse"]
+}

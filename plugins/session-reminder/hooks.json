@@ -1,0 +1,11 @@
+{
+  "session-reminder": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/session-reminder.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

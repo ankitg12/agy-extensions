@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "session-reminder",
+  "displayName": "Session Reminder",
+  "version": "0.1.0",
+  "description": "Config-driven periodic PostInvocation reminders for Antigravity CLI (defaults to a 10-minute Logseq journal checkpoint).",
+  "author": {
+    "name": "Ankit Gaur",
+    "url": "https://github.com/ankitg12"
+  },
+  "repository": "https://github.com/ankitg12/agy-extensions",
+  "license": "MIT",
+  "keywords": ["reminders", "logseq", "hooks", "productivity"]
+}
