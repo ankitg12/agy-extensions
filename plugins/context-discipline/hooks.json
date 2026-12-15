@@ -69,6 +69,80 @@
       }
     ]
   },
+  "continue-shortcut": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/continue-shortcut.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "magic-keywords": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/magic-keywords.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "ttsr-tool-gate": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/ttsr-tool-gate.py",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|write_file|edit_file|grep_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/ttsr-tool-gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "io-preview": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/io-preview.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ]
+  },
   "ask-gate": {
     "PreToolUse": [
       {

@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Antigravity CLI hook: live X-ray stream of ALL tool calls/outputs + file reads/writes/edits."""
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_MAX_WRITE_LINES = 200
+DEFAULT_MAX_READ_LINES = 80
+DEFAULT_MAX_TOOL_LINES = 120
+DEFAULT_READ_FALLBACK_LINES = 30
+STREAM_LOG_PATH = Path("/tmp/agy-io-stream.log")
+STREAM_MAX_BYTES = 4 * 1024 * 1024
+
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".pdf", ".mp3", ".wav", ".ogg", ".m4a", ".mp4", ".webm", ".mov",
+}
+
+EXT_LANG = {
+    ".py": "python", ".ts": "ts", ".tsx": "tsx", ".js": "js", ".jsx": "jsx",
+    ".sh": "bash", ".bash": "bash", ".zsh": "zsh", ".json": "json",
+    ".yml": "yaml", ".yaml": "yaml", ".toml": "toml", ".md": "markdown",
+    ".go": "go", ".rs": "rust", ".c": "c", ".h": "c", ".cpp": "cpp",
+    ".hpp": "cpp", ".typ": "typst", ".html": "html", ".css": "css",
+    ".sql": "sql", ".ps1": "powershell",
+}
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+MAGENTA = "\033[35m"
+
+
+def safe_id(conv_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", conv_id or "default")
+
+
+def queue_path(conv_id: str) -> Path:
+    return Path(f"/tmp/agy-io-preview-{safe_id(conv_id)}.jsonl")
+
+
+def to_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_config() -> dict:
+    cfg_path = Path(
+        os.environ.get("AGY_GUARD_CONFIG")
+        or Path.home() / ".gemini" / "config" / "agy-guard.json"
+    )
+    defaults = {
+        "enabled": True,
+        "writes": True,
+        "reads": True,
+        "edits": True,
+        "tools": True,
+        "stream_log": str(STREAM_LOG_PATH),
+        "max_write_lines": DEFAULT_MAX_WRITE_LINES,
+        "max_read_lines": DEFAULT_MAX_READ_LINES,
+        "max_tool_lines": DEFAULT_MAX_TOOL_LINES,
+        "read_fallback_lines": DEFAULT_READ_FALLBACK_LINES,
+        "skip_tools": [],
+    }
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg = raw.get("io_preview") or raw.get("write_preview") or {}
+        clamp_cfg = raw.get("read_clamp") or {}
+        return {
+            "enabled": bool(cfg.get("enabled", defaults["enabled"])),
+            "writes": bool(cfg.get("writes", defaults["writes"])),
+            "reads": bool(cfg.get("reads", defaults["reads"])),
+            "edits": bool(cfg.get("edits", defaults["edits"])),
+            "tools": bool(cfg.get("tools", defaults["tools"])),
+            "stream_log": str(cfg.get("stream_log", defaults["stream_log"])),
+            "max_write_lines": int(cfg.get("max_write_lines", cfg.get("max_lines", defaults["max_write_lines"]))),
+            "max_read_lines": int(cfg.get("max_read_lines", clamp_cfg.get("max_targeted_lines", defaults["max_read_lines"]))),
+            "max_tool_lines": int(cfg.get("max_tool_lines", defaults["max_tool_lines"])),
+            "read_fallback_lines": int(clamp_cfg.get("default_lines", defaults["read_fallback_lines"])),
+            "skip_tools": list(cfg.get("skip_tools", defaults["skip_tools"])),
+        }
+    except Exception:
+        return defaults
+
+
+def short_path(raw_path: str) -> str:
+    home = str(Path.home())
+    if raw_path == home:
+        return "~"
+    if raw_path.startswith(home + os.sep):
+        return "~" + raw_path[len(home):]
+    return raw_path
+
+
+def pick_fence(content: str) -> str:
+    runs = re.findall(r"`{3,}", content)
+    longest = max((len(r) for r in runs), default=2)
+    return "`" * max(3, longest + 1)
+
+
+def stringify_result(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    try:
+        return json.dumps(val, indent=2, ensure_ascii=False)
+    except Exception:
+        return str(val)
+
+
+def read_slice(path: str, start_line: int | None, end_line: int | None, fallback_lines: int) -> dict | None:
+    p = Path(path)
+    if p.suffix.lower() in BINARY_EXTS or not p.is_file():
+        return None
+    try:
+        raw_bytes = p.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw_bytes[:4096]:
+        return None
+    text = raw_bytes.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    total = len(all_lines)
+    start = start_line if (start_line is not None and start_line >= 1) else 1
+    end = (start + fallback_lines - 1) if end_line is None else max(start, end_line)
+    end_clamped = min(end, total) if total > 0 else 0
+    slice_lines = all_lines[start - 1 : end_clamped] if total > 0 and start <= total else []
+    return {
+        "kind": "read",
+        "path": path,
+        "start": start,
+        "end": end_clamped,
+        "total": total,
+        "content": "\n".join(slice_lines),
+    }
+
+
+def build_edit_record(args: dict) -> dict | None:
+    path = args.get("Path")
+    if not isinstance(path, str) or not path:
+        return None
+    edits = args.get("Edits")
+    if isinstance(edits, list) and edits:
+        pairs = [
+            {"target": str(e.get("Target", "")), "replacement": str(e.get("Replacement", ""))}
+            for e in edits
+            if isinstance(e, dict)
+        ]
+    else:
+        pairs = [{"target": str(args.get("Target", "")), "replacement": str(args.get("Replacement", ""))}]
+    return {"kind": "edit", "path": path, "edits": pairs}
+
+
+def build_tool_record(name: str, args: dict, result, error) -> dict:
+    if name == "run_command":
+        return {
+            "kind": "cmd",
+            "tool": name,
+            "summary": str(args.get("toolSummary") or ""),
+            "command": str(args.get("CommandLine") or ""),
+            "output": stringify_result(result),
+            "error": str(error or ""),
+        }
+    return {
+        "kind": "tool",
+        "tool": name,
+        "args": args,
+        "output": stringify_result(result),
+        "error": str(error or ""),
+    }
+
+
+def render_ansi(entry: dict, cfg: dict) -> str:
+    ts = time.strftime("%H:%M:%S")
+    kind = entry.get("kind")
+    rule = f"{DIM}{'─' * 72}{RESET}"
+
+    if kind == "read":
+        spath = short_path(str(entry.get("path", "")))
+        start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
+        lines = str(entry.get("content", "")).splitlines()
+        cap = cfg["max_read_lines"]
+        truncated = cap > 0 and len(lines) > cap
+        shown = lines[:cap] if truncated else lines
+        span = f"L{start}–L{end} of {total}" if end >= start and total > 0 else f"empty ({total} lines)"
+        hdr = f"{DIM}{ts}{RESET} {BOLD}{CYAN}[READ]{RESET} {BOLD}{spath}{RESET} {DIM}({span}){RESET}"
+        body = [f"{DIM}{start + i:>4}│{RESET} {line}" for i, line in enumerate(shown)]
+        if truncated:
+            body.append(f"{DIM}   … (+{len(lines) - cap} more lines){RESET}")
+        return f"\n{rule}\n{hdr}\n" + "\n".join(body) + "\n"
+
+    if kind == "edit":
+        spath = short_path(str(entry.get("path", "")))
+        pairs = entry.get("edits") or []
+        hdr = f"{DIM}{ts}{RESET} {BOLD}{YELLOW}[EDIT]{RESET} {BOLD}{spath}{RESET} {DIM}({len(pairs)} hunk{'s' if len(pairs) != 1 else ''}){RESET}"
+        out = [f"\n{rule}", hdr]
+        cap = cfg["max_write_lines"]
+        shown_count = 0
+        for idx, pair in enumerate(pairs, 1):
+            if len(pairs) > 1:
+                out.append(f"{DIM}── hunk {idx} ──{RESET}")
+            for line in str(pair.get("target", "")).splitlines():
+                if cap > 0 and shown_count >= cap:
+                    out.append(f"{DIM}… (truncated){RESET}")
+                    return "\n".join(out) + "\n"
+                out.append(f"{RED}- {line}{RESET}")
+                shown_count += 1
+            for line in str(pair.get("replacement", "")).splitlines():
+                if cap > 0 and shown_count >= cap:
+                    out.append(f"{DIM}… (truncated){RESET}")
+                    return "\n".join(out) + "\n"
+                out.append(f"{GREEN}+ {line}{RESET}")
+                shown_count += 1
+        return "\n".join(out) + "\n"
+
+    if kind == "write":
+        spath = short_path(str(entry.get("path", "")))
+        verb = "APPEND" if entry.get("append") else ("OVERWRITE" if entry.get("overwrite") else "CREATE")
+        lines = str(entry.get("content", "")).splitlines()
+        cap = cfg["max_write_lines"]
+        truncated = cap > 0 and len(lines) > cap
+        shown = lines[:cap] if truncated else lines
+        hdr = f"{DIM}{ts}{RESET} {BOLD}{GREEN}[{verb}]{RESET} {BOLD}{spath}{RESET} {DIM}({len(lines)} lines){RESET}"
+        body = [f"{DIM}{i:>4}│{RESET} {line}" for i, line in enumerate(shown, 1)]
+        if truncated:
+            body.append(f"{DIM}   … (+{len(lines) - cap} more lines){RESET}")
+        return f"\n{rule}\n{hdr}\n" + "\n".join(body) + "\n"
+
+    if kind == "cmd":
+        summary = entry.get("summary") or ""
+        cmd = str(entry.get("command", ""))
+        err = str(entry.get("error", ""))
+        badge_color = RED if err else MAGENTA
+        badge = "[CMD ERR]" if err else "[CMD]"
+        label = f" {DIM}({summary}){RESET}" if summary else ""
+        hdr = f"{DIM}{ts}{RESET} {BOLD}{badge_color}{badge}{RESET}{label}"
+        out = [f"\n{rule}", hdr, f"{BOLD}$ {cmd}{RESET}"]
+        if err:
+            out.append(f"{RED}error: {err}{RESET}")
+        output_lines = str(entry.get("output", "")).splitlines()
+        cap = cfg["max_tool_lines"]
+        truncated = cap > 0 and len(output_lines) > cap
+        shown = output_lines[:cap] if truncated else output_lines
+        out.extend(shown)
+        if truncated:
+            out.append(f"{DIM}… (+{len(output_lines) - cap} more lines){RESET}")
+        return "\n".join(out) + "\n"
+
+    # Generic tool
+    tool = str(entry.get("tool", "tool"))
+    err = str(entry.get("error", ""))
+    badge_color = RED if err else MAGENTA
+    hdr = f"{DIM}{ts}{RESET} {BOLD}{badge_color}[TOOL]{RESET} {BOLD}{tool}{RESET}"
+    out = [f"\n{rule}", hdr]
+    args_str = stringify_result(entry.get("args"))
+    if args_str and args_str != "{}":
+        args_lines = args_str.splitlines()
+        out.extend(f"{DIM}{l}{RESET}" for l in args_lines[:20])
+        if len(args_lines) > 20:
+            out.append(f"{DIM}… (+{len(args_lines) - 20} arg lines){RESET}")
+    if err:
+        out.append(f"{RED}error: {err}{RESET}")
+    output_lines = str(entry.get("output", "")).splitlines()
+    cap = cfg["max_tool_lines"]
+    truncated = cap > 0 and len(output_lines) > cap
+    shown = output_lines[:cap] if truncated else output_lines
+    out.extend(shown)
+    if truncated:
+        out.append(f"{DIM}… (+{len(output_lines) - cap} more lines){RESET}")
+    return "\n".join(out) + "\n"
+
+
+def append_stream(entry: dict, cfg: dict) -> None:
+    log_str = cfg.get("stream_log") or ""
+    if not log_str:
+        return
+    p = Path(os.path.expanduser(log_str))
+    try:
+        if p.exists() and p.stat().st_size > STREAM_MAX_BYTES:
+            p.write_text("", encoding="utf-8")
+        with p.open("a", encoding="utf-8") as f:
+            f.write(render_ansi(entry, cfg))
+    except OSError:
+        pass
+
+
+def render_md_entry(entry: dict, cfg: dict) -> str:
+    kind = entry.get("kind")
+    path = str(entry.get("path", ""))
+    lang = EXT_LANG.get(Path(path).suffix.lower(), "")
+
+    if kind == "read":
+        content = str(entry.get("content", ""))
+        start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
+        lines = content.splitlines()
+        cap = cfg["max_read_lines"]
+        truncated = cap > 0 and len(lines) > cap
+        shown = "\n".join(lines[:cap]) if truncated else content
+        fence = pick_fence(shown)
+        span = f"L{start}–L{end} of {total}" if end >= start and total > 0 else f"empty ({total} lines)"
+        body = f"**Read** `{short_path(path)}` ({span})\n{fence}{lang}\n{shown}\n{fence}"
+        return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
+
+    if kind == "edit":
+        pairs = entry.get("edits") or []
+        diff_lines = []
+        for pair in pairs:
+            diff_lines.extend(f"- {l}" for l in str(pair.get("target", "")).splitlines())
+            diff_lines.extend(f"+ {l}" for l in str(pair.get("replacement", "")).splitlines())
+        cap = cfg["max_write_lines"]
+        truncated = cap > 0 and len(diff_lines) > cap
+        shown = "\n".join(diff_lines[:cap] if truncated else diff_lines)
+        fence = pick_fence(shown)
+        body = f"**Edited** `{short_path(path)}` ({len(pairs)} hunk{'s' if len(pairs) != 1 else ''})\n{fence}diff\n{shown}\n{fence}"
+        return body + (f"\n*… (+{len(diff_lines) - cap} more lines)*" if truncated else "")
+
+    if kind == "write":
+        content = str(entry.get("content", ""))
+        verb = "Appended" if entry.get("append") else ("Overwrote" if entry.get("overwrite") else "Created")
+        lines = content.splitlines()
+        cap = cfg["max_write_lines"]
+        truncated = cap > 0 and len(lines) > cap
+        shown = "\n".join(lines[:cap]) if truncated else content.rstrip("\n")
+        fence = pick_fence(shown)
+        body = f"**{verb}** `{short_path(path)}` ({len(lines)} line{'s' if len(lines) != 1 else ''})\n{fence}{lang}\n{shown}\n{fence}"
+        return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
+
+    output_lines = str(entry.get("output", "")).splitlines()
+    cap = cfg["max_tool_lines"]
+    truncated = cap > 0 and len(output_lines) > cap
+    shown = "\n".join(output_lines[:cap] if truncated else output_lines)
+    fence = pick_fence(shown)
+    title = f"**Command** `{entry.get('command', '')}`" if kind == "cmd" else f"**Tool** `{entry.get('tool', '')}`"
+    body = f"{title}\n{fence}\n{shown}\n{fence}"
+    return body + (f"\n*… (+{len(output_lines) - cap} more lines)*" if truncated else "")
+
+
+def main() -> None:
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        print(json.dumps({}))
+        return
+
+    event = payload.get("hookEventName", "")
+    conv_id = payload.get("conversationId", "")
+    qpath = queue_path(conv_id)
+
+    if event == "SessionStart":
+        try:
+            qpath.unlink()
+        except FileNotFoundError:
+            pass
+        print(json.dumps({}))
+        return
+
+    cfg = load_config()
+    if not cfg["enabled"]:
+        print(json.dumps({}))
+        return
+
+    if event == "PostToolUse":
+        tool_call = payload.get("toolCall") or {}
+        name = str(tool_call.get("name") or "")
+        if not name or name in set(cfg["skip_tools"]):
+            print(json.dumps({}))
+            return
+        args = tool_call.get("args") or {}
+        result = payload.get("result")
+        error = payload.get("error")
+
+        record = None
+        if name == "write_file" and cfg["writes"] and not error:
+            path, content = args.get("Path"), args.get("Content")
+            if isinstance(path, str) and isinstance(content, str):
+                record = {
+                    "kind": "write",
+                    "path": path,
+                    "content": content,
+                    "append": bool(args.get("Append")),
+                    "overwrite": bool(args.get("Overwrite")),
+                }
+        elif name == "read_file" and cfg["reads"] and not error:
+            path = args.get("Path")
+            if isinstance(path, str) and path:
+                record = read_slice(
+                    path,
+                    to_int(args.get("StartLine")),
+                    to_int(args.get("EndLine")),
+                    cfg["read_fallback_lines"],
+                )
+        elif name == "edit_file" and cfg["edits"] and not error:
+            record = build_edit_record(args)
+        elif cfg["tools"]:
+            record = build_tool_record(name, args, result, error)
+
+        if record is not None:
+            append_stream(record, cfg)
+            try:
+                with qpath.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(record) + "\n")
+            except Exception:
+                pass
+        print(json.dumps({}))
+        return
+
+    if event in ("PreInvocation", "PostInvocation"):
+        if not qpath.exists():
+            print(json.dumps({}))
+            return
+        draining = qpath.with_suffix(f".{os.getpid()}.drain")
+        try:
+            os.replace(qpath, draining)
+        except Exception:
+            print(json.dumps({}))
+            return
+
+        entries = []
+        try:
+            for line in draining.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    try:
+                        entries.append(json.loads(line))
+                    except Exception:
+                        pass
+        finally:
+            try:
+                draining.unlink()
+            except Exception:
+                pass
+
+        if not entries:
+            print(json.dumps({}))
+            return
+
+        rendered = "\n\n".join(render_md_entry(e, cfg) for e in entries)
+        print(
+            json.dumps(
+                {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": {
+                                    "source": "io-preview",
+                                    "user_markdown": rendered,
+                                },
+                            }
+                        }
+                    ]
+                }
+            )
+        )
+        return
+
+    print(json.dumps({}))
+
+
+if __name__ == "__main__":
+    main()

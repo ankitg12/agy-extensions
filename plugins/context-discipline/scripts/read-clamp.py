@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 DEFAULT_LINES = 30
 MAX_TARGETED_LINES = 80
@@ -11,6 +12,21 @@ BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
     ".pdf", ".mp3", ".wav", ".ogg", ".m4a", ".mp4", ".webm", ".mov",
 }
+
+
+def load_config() -> tuple[bool, int, int]:
+    cfg_path = Path(
+        os.environ.get("AGY_GUARD_CONFIG")
+        or Path.home() / ".gemini" / "config" / "agy-guard.json"
+    )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("read_clamp", {})
+        enabled = bool(cfg.get("enabled", True))
+        default_lines = max(1, int(cfg.get("default_lines", DEFAULT_LINES)))
+        max_targeted = max(default_lines, int(cfg.get("max_targeted_lines", MAX_TARGETED_LINES)))
+        return enabled, default_lines, max_targeted
+    except Exception:
+        return True, DEFAULT_LINES, MAX_TARGETED_LINES
 
 
 def to_int(value):
@@ -34,6 +50,11 @@ def main():
         print(json.dumps({"decision": "allow"}))
         return
 
+    enabled, default_lines, max_targeted_lines = load_config()
+    if not enabled:
+        print(json.dumps({"decision": "allow"}))
+        return
+
     args = tool_call.get("args") or {}
     path = str(args.get("Path") or "")
     _, ext = os.path.splitext(path.lower())
@@ -46,7 +67,7 @@ def main():
 
     if end is None:
         clamped_start = start if (start is not None and start >= 1) else 1
-        clamped_end = clamped_start + DEFAULT_LINES - 1
+        clamped_end = clamped_start + default_lines - 1
         print(json.dumps({
             "decision": "allow",
             "overwrite": {
@@ -59,12 +80,12 @@ def main():
     clamped_start = start if (start is not None and start >= 1) else 1
     if end < clamped_start:
         end = clamped_start
-    if (end - clamped_start + 1) > MAX_TARGETED_LINES:
+    if (end - clamped_start + 1) > max_targeted_lines:
         print(json.dumps({
             "decision": "allow",
             "overwrite": {
                 "StartLine": clamped_start,
-                "EndLine": clamped_start + MAX_TARGETED_LINES - 1,
+                "EndLine": clamped_start + max_targeted_lines - 1,
             },
         }))
         return
