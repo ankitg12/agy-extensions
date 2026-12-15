@@ -143,6 +143,34 @@
       }
     ]
   },
+  "rtk-rewrite": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'command -v rtk >/dev/null 2>&1 && exec rtk hook antigravity || printf \"%s\\n\" \"{\\\"decision\\\":\\\"allow\\\"}\"'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "output-clamp": {
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/output-clamp.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
   "ask-gate": {
     "PreToolUse": [
       {

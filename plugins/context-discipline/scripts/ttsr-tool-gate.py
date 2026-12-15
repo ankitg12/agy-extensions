@@ -228,10 +228,11 @@ def build_haystacks(tool_name: str, args: dict) -> tuple[list[str], str]:
         start = args.get("StartLine")
         end = args.get("EndLine")
         haystacks.append(path_str)
-        haystacks.append(json.dumps({"path": path_str}))
         if start is not None or end is not None:
             ranged = f"{path_str}:{start or 1}-{end or ''}"
             haystacks.append(json.dumps({"path": ranged}))
+        else:
+            haystacks.append(json.dumps({"path": path_str}))
     elif tool_name == "write_file":
         path_str = str(args.get("Path") or "")
         content = str(args.get("Content") or "")

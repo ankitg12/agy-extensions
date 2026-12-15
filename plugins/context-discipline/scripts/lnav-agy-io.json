@@ -1,0 +1,38 @@
+{
+  "$schema": "https://lnav.org/schemas/format-v1.schema.json",
+  "agy_io": {
+    "title": "Antigravity CLI Tool I/O Stream",
+    "description": "Structured JSONL stream emitted by io-preview.py for all agy tool calls",
+    "json": true,
+    "file-pattern": ".*agy-io/.*\\.jsonl$",
+    "timestamp-field": "ts",
+    "level-field": "level",
+    "level": {
+      "error": "error",
+      "info": "info"
+    },
+    "body-field": "body",
+    "line-format": [
+      { "field": "__timestamp__" },
+      " [",
+      { "field": "session", "max-width": 8 },
+      "] ",
+      { "field": "tool", "min-width": 12, "max-width": 20 },
+      " ",
+      { "field": "target", "max-width": 72 },
+      " (",
+      { "field": "summary" },
+      ")\n",
+      { "field": "body" }
+    ],
+    "value": {
+      "session": { "kind": "string", "identifier": true },
+      "step": { "kind": "integer" },
+      "tool": { "kind": "string", "identifier": true },
+      "kind": { "kind": "string", "identifier": true },
+      "target": { "kind": "string" },
+      "summary": { "kind": "string" },
+      "body": { "kind": "string" }
+    }
+  }
+}

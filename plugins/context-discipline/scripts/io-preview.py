@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Antigravity CLI hook: live X-ray stream of ALL tool calls/outputs + file reads/writes/edits."""
 
+import datetime
 import json
 import os
 import re
@@ -14,6 +15,8 @@ DEFAULT_MAX_TOOL_LINES = 120
 DEFAULT_READ_FALLBACK_LINES = 30
 STREAM_LOG_PATH = Path("/tmp/agy-io-stream.log")
 STREAM_MAX_BYTES = 4 * 1024 * 1024
+JSONL_DIR_PATH = Path("/tmp/agy-io")
+JSONL_MAX_BYTES = 8 * 1024 * 1024
 
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
@@ -68,6 +71,7 @@ def load_config() -> dict:
         "edits": True,
         "tools": True,
         "stream_log": str(STREAM_LOG_PATH),
+        "jsonl_dir": str(JSONL_DIR_PATH),
         "max_write_lines": DEFAULT_MAX_WRITE_LINES,
         "max_read_lines": DEFAULT_MAX_READ_LINES,
         "max_tool_lines": DEFAULT_MAX_TOOL_LINES,
@@ -85,6 +89,7 @@ def load_config() -> dict:
             "edits": bool(cfg.get("edits", defaults["edits"])),
             "tools": bool(cfg.get("tools", defaults["tools"])),
             "stream_log": str(cfg.get("stream_log", defaults["stream_log"])),
+            "jsonl_dir": str(cfg.get("jsonl_dir", defaults["jsonl_dir"])),
             "max_write_lines": int(cfg.get("max_write_lines", cfg.get("max_lines", defaults["max_write_lines"]))),
             "max_read_lines": int(cfg.get("max_read_lines", clamp_cfg.get("max_targeted_lines", defaults["max_read_lines"]))),
             "max_tool_lines": int(cfg.get("max_tool_lines", defaults["max_tool_lines"])),
@@ -283,6 +288,88 @@ def render_ansi(entry: dict, cfg: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> dict:
+    kind = entry.get("kind")
+    path = str(entry.get("path", ""))
+    ts = datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
+    session = safe_id(conv_id)[:8]
+    level = "error" if entry.get("error") else "info"
+    target = short_path(path) if path else ""
+    summary = ""
+    body = ""
+
+    if kind == "read":
+        start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
+        summary = f"L{start}-L{end} of {total}" if end >= start and total > 0 else f"empty ({total}L)"
+        lines = str(entry.get("content", "")).splitlines()
+        cap = cfg["max_read_lines"]
+        shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
+        body = "\n".join(f"{start + i:>4} | {ln}" for i, ln in enumerate(shown))
+    elif kind == "write":
+        mode = "APPEND" if entry.get("append") else ("OVERWRITE" if entry.get("overwrite") else "CREATE")
+        lines = str(entry.get("content", "")).splitlines()
+        summary = f"{mode} {len(lines)}L"
+        cap = cfg["max_write_lines"]
+        shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
+        body = "\n".join(f"{i + 1:>4} | {ln}" for i, ln in enumerate(shown))
+    elif kind == "edit":
+        hunks = entry.get("edits") or []
+        summary = f"{len(hunks)} hunk{'s' if len(hunks) != 1 else ''}"
+        parts = []
+        for idx, h in enumerate(hunks, 1):
+            if len(hunks) > 1:
+                parts.append(f"@@ hunk {idx} @@")
+            parts.extend(f"- {ln}" for ln in str(h.get("target", "")).splitlines())
+            parts.extend(f"+ {ln}" for ln in str(h.get("replacement", "")).splitlines())
+        body = "\n".join(parts)
+    else:
+        cmd_first = str(entry.get("command") or "").strip().splitlines()[0] if entry.get("command") else ""
+        if cmd_first:
+            target = cmd_first[:160]
+        elif entry.get("summary"):
+            target = str(entry.get("summary"))[:160]
+        elif isinstance(entry.get("args"), dict):
+            target = json.dumps(entry["args"], ensure_ascii=False)[:160]
+        else:
+            target = ""
+        raw = str(entry.get("error") or entry.get("output") or "")
+        lines = raw.splitlines()
+        summary = f"ERROR {len(lines)}L" if entry.get("error") else f"{len(lines)}L"
+        cap = cfg["max_tool_lines"]
+        shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
+        body = "\n".join(shown)
+
+    return {
+        "ts": ts,
+        "level": level,
+        "session": session,
+        "step": int(step_idx) if isinstance(step_idx, int) else 0,
+        "tool": tool_name or str(entry.get("tool") or kind or "tool"),
+        "kind": str(kind or "tool"),
+        "target": target,
+        "summary": summary,
+        "body": body,
+    }
+
+
+def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> None:
+    jdir_str = cfg.get("jsonl_dir") or ""
+    if not jdir_str:
+        return
+    jdir = Path(os.path.expanduser(jdir_str))
+    try:
+        jdir.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(to_jsonl_record(entry, cfg, conv_id, step_idx, tool_name), ensure_ascii=False) + "\n"
+        for fname in (f"{safe_id(conv_id)[:8]}.jsonl", "all.jsonl"):
+            p = jdir / fname
+            if p.exists() and p.stat().st_size > JSONL_MAX_BYTES:
+                p.write_text("", encoding="utf-8")
+            with p.open("a", encoding="utf-8") as f:
+                f.write(line)
+    except OSError:
+        pass
+
+
 def append_stream(entry: dict, cfg: dict) -> None:
     log_str = cfg.get("stream_log") or ""
     if not log_str:
@@ -409,6 +496,7 @@ def main() -> None:
 
         if record is not None:
             append_stream(record, cfg)
+            append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
             try:
                 with qpath.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(record) + "\n")

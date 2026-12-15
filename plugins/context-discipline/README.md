@@ -10,7 +10,9 @@ OMP-parity guardrails, visibility, and workflow shortcuts for Antigravity CLI (`
 - **`continue-shortcut.py`** (`PreInvocation`): maps bare `.` or `c` to OMP's auto-continue prompt.
 - **`magic-keywords.py`** (`PreInvocation`): detects standalone `orchestrate` and `ultrathink` keywords outside code blocks.
 - **`ttsr-tool-gate.py`** (`SessionStart` + `PreToolUse`): enforces shared OMP TTSR regex rules from `~/.omp/agent/rules/*.md` (once per rule per session).
-- **`io-preview.py` + `agy-watch.py`** (`PostToolUse: .*`, `PreInvocation`/`PostInvocation`): streams every `read_file`, `write_file`, `edit_file` diff, `run_command` output, and tool result/error in real time to `/tmp/agy-io-stream.log` (watch in a side split via `agy-watch`) and emits `metadata.user_markdown` (`0` model tokens).
+- **`io-preview.py` + `agy-watch.py` + `lnav-agy-io.json`** (`PostToolUse: .*`, `PreInvocation`/`PostInvocation`): streams every `read_file`, `write_file`, `edit_file` diff, `run_command` output, and tool result/error in real time to `/tmp/agy-io/<session>.jsonl` (plus `/tmp/agy-io/all.jsonl` and `/tmp/agy-io-stream.log`). Symlink `lnav-agy-io.json` into `~/.lnav/formats/installed/agy-io.json` and run `agy-watch` (`lnav` by default, `--toolong`, or `--raw`) in a side split.
+- **`output-clamp.py`** (`PostToolUse: .*`): universal tool-output hard cap via `overwriteResult` (default `120` lines / `12 KB`, per-tool configurable in `agy-guard.json`) with automatic full-output disk spillover to `/tmp/agy-tool-outputs/`.
+- **`rtk-rewrite`** (`PreToolUse: run_command`): delegates transparently to `rtk hook antigravity` when `rtk` is installed (`brew install rtk`), degrading cleanly to allow if absent.
 - **`skills/deep/SKILL.md` (`/deep`) & `skills/omfg/SKILL.md` (`/omfg`)**: Felix Rieseberg's Depth rewrite prompt and shared TTSR rule authoring into `~/.omp/agent/rules/<name>.md`.
 
 ## Recommended CLI `settings.json`
