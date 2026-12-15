@@ -293,7 +293,7 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
     path = str(entry.get("path", ""))
     ts = datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
     session = safe_id(conv_id)[:8]
-    level = "error" if entry.get("error") else "info"
+    level = "error" if entry.get("error") else ("warning" if kind in ("write", "edit") else "info")
     target = short_path(path) if path else ""
     summary = ""
     body = ""
@@ -323,9 +323,10 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
             parts.extend(f"+ {ln}" for ln in str(h.get("replacement", "")).splitlines())
         body = "\n".join(parts)
     else:
-        cmd_first = str(entry.get("command") or "").strip().splitlines()[0] if entry.get("command") else ""
+        full_cmd = str(entry.get("command") or "").strip()
+        cmd_first = full_cmd.splitlines()[0] if full_cmd else ""
         if cmd_first:
-            target = cmd_first[:160]
+            target = f"$ {cmd_first}"[:160]
         elif entry.get("summary"):
             target = str(entry.get("summary"))[:160]
         elif isinstance(entry.get("args"), dict):
@@ -337,7 +338,19 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
         summary = f"ERROR {len(lines)}L" if entry.get("error") else f"{len(lines)}L"
         cap = cfg["max_tool_lines"]
         shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
-        body = "\n".join(shown)
+        body_parts: list[str] = []
+        if full_cmd:
+            cmd_desc = str(entry.get("summary") or "").strip()
+            if cmd_desc:
+                body_parts.append(f"# {cmd_desc}")
+            body_parts.append(f"$ {full_cmd}")
+        elif isinstance(entry.get("args"), dict) and entry["args"]:
+            arg_lines = json.dumps(entry["args"], indent=2, ensure_ascii=False).splitlines()
+            body_parts.extend(arg_lines[:15])
+            if len(arg_lines) > 15:
+                body_parts.append(f"… (+{len(arg_lines) - 15} arg lines)")
+        body_parts.extend(shown)
+        body = "\n".join(body_parts)
 
     return {
         "ts": ts,
@@ -359,7 +372,20 @@ def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str)
     jdir = Path(os.path.expanduser(jdir_str))
     try:
         jdir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(to_jsonl_record(entry, cfg, conv_id, step_idx, tool_name), ensure_ascii=False) + "\n"
+        rec = to_jsonl_record(entry, cfg, conv_id, step_idx, tool_name)
+        try:
+            hook_dir = str(Path(__file__).resolve().parent)
+            if hook_dir not in sys.path:
+                sys.path.insert(0, hook_dir)
+            import transcript_sync
+
+            wcfg = transcript_sync.load_watch_config()
+            rec = transcript_sync.apply_wrap_to_record(
+                rec, wrap_width=wcfg["wrap_width"], wrap_kinds=wcfg["wrap_kinds"]
+            )
+        except Exception:
+            pass
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
         for fname in (f"{safe_id(conv_id)[:8]}.jsonl", "all.jsonl"):
             p = jdir / fname
             if p.exists() and p.stat().st_size > JSONL_MAX_BYTES:
@@ -370,17 +396,43 @@ def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str)
         pass
 
 
-def append_stream(entry: dict, cfg: dict) -> None:
+def append_stream(entry: dict, cfg: dict, conv_id: str = "") -> None:
+    rendered = render_ansi(entry, cfg)
+    targets: list[Path] = []
     log_str = cfg.get("stream_log") or ""
-    if not log_str:
+    if log_str:
+        targets.append(Path(os.path.expanduser(log_str)))
+    jdir_str = cfg.get("jsonl_dir") or ""
+    if jdir_str and conv_id:
+        jdir = Path(os.path.expanduser(jdir_str))
+        try:
+            jdir.mkdir(parents=True, exist_ok=True)
+            targets.append(jdir / f"{safe_id(conv_id)[:8]}.ansi.log")
+        except OSError:
+            pass
+    for p in targets:
+        try:
+            if p.exists() and p.stat().st_size > STREAM_MAX_BYTES:
+                p.write_text("", encoding="utf-8")
+            with p.open("a", encoding="utf-8") as f:
+                f.write(rendered)
+        except OSError:
+            pass
+
+
+def _sync_transcript_best_effort(conv_id: str, cfg: dict) -> None:
+    if not conv_id:
         return
-    p = Path(os.path.expanduser(log_str))
     try:
-        if p.exists() and p.stat().st_size > STREAM_MAX_BYTES:
-            p.write_text("", encoding="utf-8")
-        with p.open("a", encoding="utf-8") as f:
-            f.write(render_ansi(entry, cfg))
-    except OSError:
+        hook_dir = str(Path(__file__).resolve().parent)
+        if hook_dir not in sys.path:
+            sys.path.insert(0, hook_dir)
+        import transcript_sync
+
+        jdir = Path(os.path.expanduser(cfg.get("jsonl_dir") or str(JSONL_DIR_PATH)))
+        slog = Path(os.path.expanduser(cfg.get("stream_log") or str(STREAM_LOG_PATH)))
+        transcript_sync.sync_session_transcript(conv_id, jsonl_dir=jdir, stream_log=slog)
+    except Exception:
         pass
 
 
@@ -495,7 +547,8 @@ def main() -> None:
             record = build_tool_record(name, args, result, error)
 
         if record is not None:
-            append_stream(record, cfg)
+            _sync_transcript_best_effort(conv_id, cfg)
+            append_stream(record, cfg, conv_id)
             append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
             try:
                 with qpath.open("a", encoding="utf-8") as f:
@@ -505,8 +558,9 @@ def main() -> None:
         print(json.dumps({}))
         return
 
-    if event in ("PreInvocation", "PostInvocation"):
-        if not qpath.exists():
+    if event in ("PreInvocation", "PostInvocation", "Stop"):
+        _sync_transcript_best_effort(conv_id, cfg)
+        if event == "Stop" or not qpath.exists():
             print(json.dumps({}))
             return
         draining = qpath.with_suffix(f".{os.getpid()}.drain")

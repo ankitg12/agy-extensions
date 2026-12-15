@@ -1,35 +1,39 @@
 {
   "$schema": "https://lnav.org/schemas/format-v1.schema.json",
   "agy_io": {
-    "title": "Antigravity CLI Tool I/O Stream",
-    "description": "Structured JSONL stream emitted by io-preview.py for all agy tool calls",
+    "title": "Antigravity Live Session & Tool I/O Stream",
+    "description": "Structured JSONL stream emitted by io-preview.py and transcript_sync.py for agy GUI/CLI sessions",
     "json": true,
     "file-pattern": ".*agy-io/.*\\.jsonl$",
     "timestamp-field": "ts",
     "level-field": "level",
     "level": {
       "error": "error",
-      "info": "info"
+      "warning": "warning",
+      "notice": "notice",
+      "info": "info",
+      "debug": "debug"
     },
     "body-field": "body",
     "line-format": [
       { "field": "__timestamp__" },
       " [",
-      { "field": "session", "max-width": 8 },
+      { "field": "session", "max-width": 8, "overflow": "truncate" },
       "] ",
-      { "field": "tool", "min-width": 12, "max-width": 20 },
+      { "field": "tool", "min-width": 12, "max-width": 22, "overflow": "truncate" },
       " ",
-      { "field": "target", "max-width": 72 },
+      { "field": "target", "max-width": 110, "overflow": "truncate" },
       " (",
-      { "field": "summary" },
+      { "field": "summary", "max-width": 40, "overflow": "truncate" },
       ")\n",
       { "field": "body" }
     ],
     "value": {
       "session": { "kind": "string", "identifier": true },
-      "step": { "kind": "integer" },
+      "step": { "kind": "integer", "hidden": true },
       "tool": { "kind": "string", "identifier": true },
-      "kind": { "kind": "string", "identifier": true },
+      "kind": { "kind": "string", "identifier": true, "hidden": true },
+      "level": { "kind": "string", "hidden": true },
       "target": { "kind": "string" },
       "summary": { "kind": "string" },
       "body": { "kind": "string" }

@@ -10,7 +10,7 @@ OMP-parity guardrails, visibility, and workflow shortcuts for Antigravity CLI (`
 - **`continue-shortcut.py`** (`PreInvocation`): maps bare `.` or `c` to OMP's auto-continue prompt.
 - **`magic-keywords.py`** (`PreInvocation`): detects standalone `orchestrate` and `ultrathink` keywords outside code blocks.
 - **`ttsr-tool-gate.py`** (`SessionStart` + `PreToolUse`): enforces shared OMP TTSR regex rules from `~/.omp/agent/rules/*.md` (once per rule per session).
-- **`io-preview.py` + `agy-watch.py` + `lnav-agy-io.json`** (`PostToolUse: .*`, `PreInvocation`/`PostInvocation`): streams every `read_file`, `write_file`, `edit_file` diff, `run_command` output, and tool result/error in real time to `/tmp/agy-io/<session>.jsonl` (plus `/tmp/agy-io/all.jsonl` and `/tmp/agy-io-stream.log`). Symlink `lnav-agy-io.json` into `~/.lnav/formats/installed/agy-io.json` and run `agy-watch` (`lnav` by default, `--toolong`, or `--raw`) in a side split.
+- **`io-preview.py` + `transcript_sync.py` + `rich_stream.py` + `agy-watch.py` + `lnav-agy-io.json`** (`PostToolUse: .*`, `PreInvocation`/`PostInvocation`/`Stop`): live GUI & CLI session X-ray streaming user prompts, model thought traces (`THINK`), assistant replies, pre-execution tool calls (`CALL:*`), full commands (`$ ...`), `read_file`/`write_file` slices, `edit_file` diffs, and errors to `/tmp/agy-io/<session>.jsonl` (plus `all.jsonl` and `latest.jsonl`). Run `agy-watch --latest` to dynamically auto-follow whichever GUI or CLI session is active (`--raw` Rich Markdown/syntax/diffs, `--lnav`, `--toolong`, `--plain`, `--list`, `--fold`, `--no-thoughts`).
 - **`output-clamp.py`** (`PostToolUse: .*`): universal tool-output hard cap via `overwriteResult` (default `120` lines / `12 KB`, per-tool configurable in `agy-guard.json`) with automatic full-output disk spillover to `/tmp/agy-tool-outputs/`.
 - **`rtk-rewrite`** (`PreToolUse: run_command`): delegates transparently to `rtk hook antigravity` when `rtk` is installed (`brew install rtk`), degrading cleanly to allow if absent.
 - **`skills/deep/SKILL.md` (`/deep`) & `skills/omfg/SKILL.md` (`/omfg`)**: Felix Rieseberg's Depth rewrite prompt and shared TTSR rule authoring into `~/.omp/agent/rules/<name>.md`.
@@ -62,6 +62,7 @@ agy() {
   "magic_keywords": { "enabled": true, "keywords": ["orchestrate", "ultrathink"] },
   "ttsr_gate": { "enabled": true, "rules_dir": "~/.omp/agent/rules", "once_per_session": true, "skip_rules": [] },
   "read_clamp": { "enabled": true, "default_lines": 30, "max_targeted_lines": 80 },
-  "io_preview": { "enabled": true, "writes": true, "reads": true, "edits": true, "tools": true, "max_write_lines": 200, "max_read_lines": 80, "max_tool_lines": 120, "skip_tools": [] }
+  "io_preview": { "enabled": true, "writes": true, "reads": true, "edits": true, "tools": true, "max_write_lines": 200, "max_read_lines": 80, "max_tool_lines": 120, "skip_tools": [] },
+  "agy_watch": { "default_mode": "raw", "wrap_width": 96, "wrap_kinds": ["think", "assistant", "user", "cmd", "call", "tool", "error", "read", "write", "edit"], "fold_lines": {}, "include_thoughts": true, "poll_seconds": 0.3 }
 }
 ```
