@@ -3,7 +3,7 @@
   "name": "context-discipline",
   "displayName": "Context Discipline",
   "version": "0.1.0",
-  "description": "Token-conscious guardrails for Antigravity CLI: read clamping, lean-reads + mdq, interactive choice pickers, /reuse hard freeze, and a 125k raw-token context ceiling.",
+  "description": "Token-conscious guardrails for Antigravity CLI: read-size clamping, tool output clamping, lean-reads + mdq rule, and /reuse hard freeze.",
   "author": {
     "name": "Ankit Gaur",
     "url": "https://github.com/ankitg12"

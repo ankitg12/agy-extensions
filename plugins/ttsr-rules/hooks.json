@@ -1,0 +1,30 @@
+{
+  "ttsr-tool-gate": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/ttsr-tool-gate.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/ttsr-tool-gate.py",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|write_file|edit_file|grep_search|find_by_name|search_web",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/ttsr-tool-gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

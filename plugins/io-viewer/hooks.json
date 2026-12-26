@@ -1,0 +1,44 @@
+{
+  "io-preview": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/io-preview.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/io-preview.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

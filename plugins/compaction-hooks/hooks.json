@@ -1,0 +1,11 @@
+{
+  "post-compact": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/post-compact.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

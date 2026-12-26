@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ux-ergonomics",
+  "displayName": "UX Ergonomics",
+  "version": "0.1.0",
+  "description": "Interactive multi-select choice enforcement, quick continue shortcuts, magic keywords, and the /deep prompt refinement skill for Antigravity CLI.",
+  "author": {
+    "name": "Ankit Gaur",
+    "url": "https://github.com/ankitg12"
+  },
+  "repository": "https://github.com/ankitg12/agy-extensions",
+  "license": "MIT",
+  "keywords": ["ux", "shortcuts", "interactive", "hooks", "deep"]
+}

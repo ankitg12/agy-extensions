@@ -1,0 +1,53 @@
+{
+  "continue-shortcut": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/continue-shortcut.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "magic-keywords": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/magic-keywords.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "ask-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/ask-gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/ask-gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/ask-gate.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

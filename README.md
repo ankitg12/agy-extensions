@@ -6,7 +6,11 @@ Personal plugins and lifecycle hooks for Google Antigravity CLI (`agy`).
 
 | Plugin | What it provides |
 | --- | --- |
-| [`plugins/context-discipline`](plugins/context-discipline/) | Read-size clamp (`read_file` 30/80 lines), `lean-reads` (`rg` + `mdq`) & `interactive-choices` rules, `/reuse` hard-freeze skill, 125k raw-token `ctx-guard`, and optional `statusline.py`. |
+| [`plugins/context-discipline`](plugins/context-discipline/) | Read-size clamp (`read_file` 30/80 lines), tool output clamp (`output-clamp`), `lean-reads` (`rg` + `mdq`) rule, and `/reuse` hard-freeze skill. |
+| [`plugins/compaction-hooks`](plugins/compaction-hooks/) | Post-compaction recovery (`post-compact`: re-arms session hook latches, spills untruncated `CHECKPOINT` summary + WezTerm popup) and `statusline.py` telemetry. |
+| [`plugins/ttsr-rules`](plugins/ttsr-rules/) | Shared Time-Traveling Stream Rules enforcement (`ttsr-tool-gate`) across OMP and `agy`, plus `/omfg` rule creation skill. |
+| [`plugins/io-viewer`](plugins/io-viewer/) | Live tool/file I/O preview stream (`io-preview`) and companion WezTerm / CLI watchers (`agy_viewer`, `agy-watch`). |
+| [`plugins/ux-ergonomics`](plugins/ux-ergonomics/) | Interactive multi-select choice gate (`ask-gate` + `interactive-choices` rule), quick continue shortcuts, magic keywords, and `/deep` skill. |
 | [`plugins/session-reminder`](plugins/session-reminder/) | Config-driven periodic `PostInvocation` reminders via `~/.gemini/config/agy-guard.json` (default: 10m Logseq journal checkpoint). |
 
 ## Install
@@ -14,16 +18,22 @@ Personal plugins and lifecycle hooks for Google Antigravity CLI (`agy`).
 ```bash
 # From GitHub (once pushed)
 agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/context-discipline
+agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/compaction-hooks
+agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/ttsr-rules
+agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/io-viewer
+agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/ux-ergonomics
 agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/session-reminder
 
 # Or from a local checkout
-agy plugin install ./plugins/context-discipline
-agy plugin install ./plugins/session-reminder
+for p in context-discipline compaction-hooks ttsr-rules io-viewer ux-ergonomics session-reminder; do
+  agy plugin install "./plugins/$p"
+done
 ```
 
 ## Validate
 
 ```bash
-agy plugin validate ./plugins/context-discipline --strict
-agy plugin validate ./plugins/session-reminder --strict
+for p in context-discipline compaction-hooks ttsr-rules io-viewer ux-ergonomics session-reminder; do
+  agy plugin validate "./plugins/$p" --strict
+done
 ```

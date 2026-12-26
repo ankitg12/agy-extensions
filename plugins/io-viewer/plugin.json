@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "io-viewer",
+  "displayName": "IO Preview & WezTerm Viewer",
+  "version": "0.1.0",
+  "description": "Live tool/file I/O preview stream and WezTerm viewer pane for Antigravity CLI sessions.",
+  "author": {
+    "name": "Ankit Gaur",
+    "url": "https://github.com/ankitg12"
+  },
+  "repository": "https://github.com/ankitg12/agy-extensions",
+  "license": "MIT",
+  "keywords": ["viewer", "wezterm", "preview", "logs", "hooks"]
+}
