@@ -46,19 +46,57 @@ NOOP_SELECTION_RE = re.compile(
 )
 
 
-def _is_noop_selection(payload: dict) -> bool:
-    """True when ask_question result is strictly skip / wrap-up / done."""
-    raw = payload.get("result")
-    if not isinstance(raw, str) or not raw.strip():
-        return False
+def _extract_answer_lines(raw: str) -> list[str]:
     answers: list[str] = []
     for line in raw.splitlines():
         m = re.match(r"^\s*A\d+:\s*(.+?)\s*$", line)
         if m:
             answers.append(m.group(1).strip())
+    return answers
+
+
+def _is_noop_selection(payload: dict) -> bool:
+    """True when ask_question result is strictly skip / wrap-up / done."""
+    raw = payload.get("result")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    answers = _extract_answer_lines(raw)
     if not answers:
         return False
     return all(bool(NOOP_SELECTION_RE.match(a)) for a in answers)
+
+
+def _extract_question_options(payload: dict) -> list[str]:
+    args = (payload.get("toolCall") or {}).get("args") or {}
+    questions = args.get("questions")
+    if isinstance(questions, str):
+        with contextlib.suppress(Exception):
+            questions = json.loads(questions)
+    if not isinstance(questions, list):
+        return []
+    options: list[str] = []
+    for q in questions:
+        opts = q.get("options") if isinstance(q, dict) else None
+        if isinstance(opts, list):
+            options.extend(o.strip() for o in opts if isinstance(o, str) and o.strip())
+    return options
+
+
+def _selected_option_count(payload: dict) -> int:
+    """Count selected non-noop options from an ask_question PostToolUse payload."""
+    n = _selection_count(json.dumps(payload, ensure_ascii=False))
+    raw = payload.get("result")
+    if not isinstance(raw, str) or not raw.strip():
+        return n
+    answers = _extract_answer_lines(raw)
+    remaining_text = "\n".join(answers) if answers else raw
+    matched = 0
+    for opt in sorted(_extract_question_options(payload), key=len, reverse=True):
+        if opt in remaining_text:
+            remaining_text = remaining_text.replace(opt, "", 1)
+            if not NOOP_SELECTION_RE.match(opt):
+                matched += 1
+    return max(n, matched)
 
 
 @contextlib.contextmanager
@@ -167,9 +205,7 @@ def _handle_post_tool_use(payload: dict, path: str) -> dict:
                 if not _is_noop_selection(payload):
                     # Selection made: >=1 search_web required, one per selected
                     # option when countable (DRW gate, mirrors reuse-drw-gate.ts).
-                    next_state["await_search"] = max(
-                        1, _selection_count(json.dumps(payload, ensure_ascii=False))
-                    )
+                    next_state["await_search"] = max(1, _selected_option_count(payload))
                 write_state(path, next_state)
     elif tool_name == "search_web":
         with _state_lock(path):
