@@ -3,6 +3,7 @@
   "name": "compaction-hooks",
   "displayName": "Compaction Hooks",
   "version": "0.1.0",
+  "logo": "assets/logo.svg",
   "description": "Post-compaction recovery for Antigravity CLI: re-arms once-per-session hook latches, spills untruncated CHECKPOINT summaries to a WezTerm viewer pane, and provides statusline token telemetry.",
   "author": {
     "name": "Ankit Gaur",

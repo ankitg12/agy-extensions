@@ -3,6 +3,7 @@
   "name": "ttsr-rules",
   "displayName": "TTSR Rules Gate",
   "version": "0.1.0",
+  "logo": "assets/logo.svg",
   "description": "Time-Traveling Stream Rules (TTSR) enforcement for Antigravity CLI, sharing ~/.omp/agent/rules/*.md across OMP and agy, plus the /omfg rule-creation skill.",
   "author": {
     "name": "Ankit Gaur",

@@ -7,7 +7,7 @@ Personal plugins and lifecycle hooks for Google Antigravity CLI (`agy`).
 | Plugin | What it provides |
 | --- | --- |
 | [`plugins/context-discipline`](plugins/context-discipline/) | Read-size clamp (`read_file` 30/80 lines), tool output clamp (`output-clamp`), `lean-reads` (`rg` + `mdq`) rule, and `/reuse` hard-freeze skill. |
-| [`plugins/compaction-hooks`](plugins/compaction-hooks/) | Post-compaction recovery (`post-compact`: re-arms session hook latches, spills untruncated `CHECKPOINT` summary + WezTerm popup) and `statusline.py` telemetry. |
+| [`plugins/compaction-hooks`](plugins/compaction-hooks/) | Standalone post-compaction recovery (`post-compact`: detects new `CHECKPOINT` `step_index` directly from `transcript.jsonl`, re-arms session hook latches, spills untruncated summary + WezTerm popup) and optional `statusline.py` telemetry. |
 | [`plugins/ttsr-rules`](plugins/ttsr-rules/) | Shared Time-Traveling Stream Rules enforcement (`ttsr-tool-gate`) across OMP and `agy`, plus `/omfg` rule creation skill. |
 | [`plugins/io-viewer`](plugins/io-viewer/) | Live tool/file I/O preview stream (`io-preview`) and companion WezTerm / CLI watchers (`agy_viewer`, `agy-watch`). |
 | [`plugins/ux-ergonomics`](plugins/ux-ergonomics/) | Interactive multi-select choice gate (`ask-gate` + `interactive-choices` rule), quick continue shortcuts, magic keywords, and `/deep` skill. |
@@ -32,8 +32,12 @@ done
 
 ## Validate
 
+Every plugin ships a bundled 1:1 `assets/logo.svg` and passes strict validation with zero warnings or notes:
+
 ```bash
 for p in context-discipline compaction-hooks ttsr-rules io-viewer ux-ergonomics session-reminder; do
   agy plugin validate "./plugins/$p" --strict
 done
 ```
+
+> **Marketplace catalog note:** `agy plugin validate marketplace.json` requires remote `https://` `.zip` archives pinned with `sha256` digests (it rejects local directory paths and `file://` URLs). Generate `marketplace.json` when publishing versioned `.zip` assets to GitHub Releases.

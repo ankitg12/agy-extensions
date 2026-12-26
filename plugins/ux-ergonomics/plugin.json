@@ -3,6 +3,7 @@
   "name": "ux-ergonomics",
   "displayName": "UX Ergonomics",
   "version": "0.1.0",
+  "logo": "assets/logo.svg",
   "description": "Interactive multi-select choice enforcement, quick continue shortcuts, magic keywords, and the /deep prompt refinement skill for Antigravity CLI.",
   "author": {
     "name": "Ankit Gaur",

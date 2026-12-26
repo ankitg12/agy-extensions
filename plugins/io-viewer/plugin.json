@@ -3,6 +3,7 @@
   "name": "io-viewer",
   "displayName": "IO Preview & WezTerm Viewer",
   "version": "0.1.0",
+  "logo": "assets/logo.svg",
   "description": "Live tool/file I/O preview stream and WezTerm viewer pane for Antigravity CLI sessions.",
   "author": {
     "name": "Ankit Gaur",

@@ -3,6 +3,7 @@
   "name": "session-reminder",
   "displayName": "Session Reminder",
   "version": "0.1.0",
+  "logo": "assets/logo.svg",
   "description": "Config-driven periodic PostInvocation reminders for Antigravity CLI (defaults to a 10-minute Logseq journal checkpoint).",
   "author": {
     "name": "Ankit Gaur",
