@@ -7,6 +7,12 @@ import re
 import sys
 from pathlib import Path
 
+HOOK_DIR = str(Path(__file__).resolve().parent)
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)
+
+from turn_state import claim_user_turn  # noqa: E402
+
 FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
@@ -92,7 +98,7 @@ def main() -> None:
                 }
             })
 
-    if steps:
+    if steps and claim_user_turn("magic-keywords", payload):
         print(json.dumps({"injectSteps": steps}))
     else:
         print(json.dumps({}))

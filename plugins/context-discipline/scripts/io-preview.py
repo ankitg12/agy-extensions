@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Antigravity CLI hook: live X-ray stream of ALL tool calls/outputs + file reads/writes/edits."""
 
+import contextlib
 import datetime
 import json
 import os
@@ -188,6 +189,26 @@ def build_tool_record(name: str, args: dict, result, error) -> dict:
     }
 
 
+def _render_ansi_edit(entry: dict, cfg: dict, ts: str, rule: str) -> str:
+    spath = short_path(str(entry.get("path", "")))
+    pairs = entry.get("edits") or []
+    hdr = f"{DIM}{ts}{RESET} {BOLD}{YELLOW}[EDIT]{RESET} {BOLD}{spath}{RESET} {DIM}({len(pairs)} hunk{'s' if len(pairs) != 1 else ''}){RESET}"
+    out = [f"\n{rule}", hdr]
+    cap = cfg["max_write_lines"]
+    shown_count = 0
+    for idx, pair in enumerate(pairs, 1):
+        if len(pairs) > 1:
+            out.append(f"{DIM}── hunk {idx} ──{RESET}")
+        for prefix, color, key in (("-", RED, "target"), ("+", GREEN, "replacement")):
+            for line in str(pair.get(key, "")).splitlines():
+                if cap > 0 and shown_count >= cap:
+                    out.append(f"{DIM}… (truncated){RESET}")
+                    return "\n".join(out) + "\n"
+                out.append(f"{color}{prefix} {line}{RESET}")
+                shown_count += 1
+    return "\n".join(out) + "\n"
+
+
 def render_ansi(entry: dict, cfg: dict) -> str:
     ts = time.strftime("%H:%M:%S")
     kind = entry.get("kind")
@@ -208,28 +229,7 @@ def render_ansi(entry: dict, cfg: dict) -> str:
         return f"\n{rule}\n{hdr}\n" + "\n".join(body) + "\n"
 
     if kind == "edit":
-        spath = short_path(str(entry.get("path", "")))
-        pairs = entry.get("edits") or []
-        hdr = f"{DIM}{ts}{RESET} {BOLD}{YELLOW}[EDIT]{RESET} {BOLD}{spath}{RESET} {DIM}({len(pairs)} hunk{'s' if len(pairs) != 1 else ''}){RESET}"
-        out = [f"\n{rule}", hdr]
-        cap = cfg["max_write_lines"]
-        shown_count = 0
-        for idx, pair in enumerate(pairs, 1):
-            if len(pairs) > 1:
-                out.append(f"{DIM}── hunk {idx} ──{RESET}")
-            for line in str(pair.get("target", "")).splitlines():
-                if cap > 0 and shown_count >= cap:
-                    out.append(f"{DIM}… (truncated){RESET}")
-                    return "\n".join(out) + "\n"
-                out.append(f"{RED}- {line}{RESET}")
-                shown_count += 1
-            for line in str(pair.get("replacement", "")).splitlines():
-                if cap > 0 and shown_count >= cap:
-                    out.append(f"{DIM}… (truncated){RESET}")
-                    return "\n".join(out) + "\n"
-                out.append(f"{GREEN}+ {line}{RESET}")
-                shown_count += 1
-        return "\n".join(out) + "\n"
+        return _render_ansi_edit(entry, cfg, ts, rule)
 
     if kind == "write":
         spath = short_path(str(entry.get("path", "")))
@@ -273,7 +273,7 @@ def render_ansi(entry: dict, cfg: dict) -> str:
     args_str = stringify_result(entry.get("args"))
     if args_str and args_str != "{}":
         args_lines = args_str.splitlines()
-        out.extend(f"{DIM}{l}{RESET}" for l in args_lines[:20])
+        out.extend(f"{DIM}{line}{RESET}" for line in args_lines[:20])
         if len(args_lines) > 20:
             out.append(f"{DIM}… (+{len(args_lines) - 20} arg lines){RESET}")
     if err:
@@ -286,6 +286,37 @@ def render_ansi(entry: dict, cfg: dict) -> str:
     if truncated:
         out.append(f"{DIM}… (+{len(output_lines) - cap} more lines){RESET}")
     return "\n".join(out) + "\n"
+
+
+def _jsonl_generic_parts(entry: dict, cfg: dict) -> tuple[str, str, str]:
+    full_cmd = str(entry.get("command") or "").strip()
+    cmd_first = full_cmd.splitlines()[0] if full_cmd else ""
+    if cmd_first:
+        target = f"$ {cmd_first}"[:160]
+    elif entry.get("summary"):
+        target = str(entry.get("summary"))[:160]
+    elif isinstance(entry.get("args"), dict):
+        target = json.dumps(entry["args"], ensure_ascii=False)[:160]
+    else:
+        target = ""
+    raw = str(entry.get("error") or entry.get("output") or "")
+    lines = raw.splitlines()
+    summary = f"ERROR {len(lines)}L" if entry.get("error") else f"{len(lines)}L"
+    cap = cfg["max_tool_lines"]
+    shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
+    body_parts: list[str] = []
+    if full_cmd:
+        cmd_desc = str(entry.get("summary") or "").strip()
+        if cmd_desc:
+            body_parts.append(f"# {cmd_desc}")
+        body_parts.append(f"$ {full_cmd}")
+    elif isinstance(entry.get("args"), dict) and entry["args"]:
+        arg_lines = json.dumps(entry["args"], indent=2, ensure_ascii=False).splitlines()
+        body_parts.extend(arg_lines[:15])
+        if len(arg_lines) > 15:
+            body_parts.append(f"… (+{len(arg_lines) - 15} arg lines)")
+    body_parts.extend(shown)
+    return target, summary, "\n".join(body_parts)
 
 
 def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> dict:
@@ -323,36 +354,9 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
             parts.extend(f"+ {ln}" for ln in str(h.get("replacement", "")).splitlines())
         body = "\n".join(parts)
     else:
-        full_cmd = str(entry.get("command") or "").strip()
-        cmd_first = full_cmd.splitlines()[0] if full_cmd else ""
-        if cmd_first:
-            target = f"$ {cmd_first}"[:160]
-        elif entry.get("summary"):
-            target = str(entry.get("summary"))[:160]
-        elif isinstance(entry.get("args"), dict):
-            target = json.dumps(entry["args"], ensure_ascii=False)[:160]
-        else:
-            target = ""
-        raw = str(entry.get("error") or entry.get("output") or "")
-        lines = raw.splitlines()
-        summary = f"ERROR {len(lines)}L" if entry.get("error") else f"{len(lines)}L"
-        cap = cfg["max_tool_lines"]
-        shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
-        body_parts: list[str] = []
-        if full_cmd:
-            cmd_desc = str(entry.get("summary") or "").strip()
-            if cmd_desc:
-                body_parts.append(f"# {cmd_desc}")
-            body_parts.append(f"$ {full_cmd}")
-        elif isinstance(entry.get("args"), dict) and entry["args"]:
-            arg_lines = json.dumps(entry["args"], indent=2, ensure_ascii=False).splitlines()
-            body_parts.extend(arg_lines[:15])
-            if len(arg_lines) > 15:
-                body_parts.append(f"… (+{len(arg_lines) - 15} arg lines)")
-        body_parts.extend(shown)
-        body = "\n".join(body_parts)
+        target, summary, body = _jsonl_generic_parts(entry, cfg)
 
-    return {
+    rec = {
         "ts": ts,
         "level": level,
         "session": session,
@@ -363,6 +367,30 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
         "summary": summary,
         "body": body,
     }
+    if path:
+        rec["path"] = path
+    if kind == "read":
+        rec["start"] = int(entry.get("start", 1))
+        rec["end"] = int(entry.get("end", 0))
+    elif kind == "write":
+        rec["start"] = 1
+    return rec
+
+
+def write_pane_conv_pointer(conv_id: str, cfg: dict) -> None:
+    pane = os.environ.get("WEZTERM_PANE", "").strip()
+    jdir_str = cfg.get("jsonl_dir") or ""
+    if not pane or not conv_id or not jdir_str:
+        return
+    jdir = Path(os.path.expanduser(jdir_str))
+    try:
+        jdir.mkdir(parents=True, exist_ok=True)
+        ptr = jdir / f"pane-{safe_id(pane)}.conv"
+        tmp = jdir / f".pane-{safe_id(pane)}.{os.getpid()}.tmp"
+        tmp.write_text(safe_id(conv_id) + "\n", encoding="utf-8")
+        os.replace(tmp, ptr)
+    except OSError:
+        pass
 
 
 def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> None:
@@ -457,8 +485,8 @@ def render_md_entry(entry: dict, cfg: dict) -> str:
         pairs = entry.get("edits") or []
         diff_lines = []
         for pair in pairs:
-            diff_lines.extend(f"- {l}" for l in str(pair.get("target", "")).splitlines())
-            diff_lines.extend(f"+ {l}" for l in str(pair.get("replacement", "")).splitlines())
+            diff_lines.extend(f"- {line}" for line in str(pair.get("target", "")).splitlines())
+            diff_lines.extend(f"+ {line}" for line in str(pair.get("replacement", "")).splitlines())
         cap = cfg["max_write_lines"]
         truncated = cap > 0 and len(diff_lines) > cap
         shown = "\n".join(diff_lines[:cap] if truncated else diff_lines)
@@ -477,6 +505,13 @@ def render_md_entry(entry: dict, cfg: dict) -> str:
         body = f"**{verb}** `{short_path(path)}` ({len(lines)} line{'s' if len(lines) != 1 else ''})\n{fence}{lang}\n{shown}\n{fence}"
         return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
 
+    if kind == "tool" and entry.get("tool") == "search_web":
+        raw_out = str(entry.get("output", "")).strip()
+        args = entry.get("args") or {}
+        query = str(args.get("query") or "")
+        hdr = f"**WebSearch** `{query}`" if query else "**WebSearch**"
+        return f"{hdr}\n\n{raw_out}" if raw_out else hdr
+
     output_lines = str(entry.get("output", "")).splitlines()
     cap = cfg["max_tool_lines"]
     truncated = cap > 0 and len(output_lines) > cap
@@ -485,6 +520,97 @@ def render_md_entry(entry: dict, cfg: dict) -> str:
     title = f"**Command** `{entry.get('command', '')}`" if kind == "cmd" else f"**Tool** `{entry.get('tool', '')}`"
     body = f"{title}\n{fence}\n{shown}\n{fence}"
     return body + (f"\n*… (+{len(output_lines) - cap} more lines)*" if truncated else "")
+
+
+def _record_for_tool_call(
+    name: str, args: dict, result: object, error: object, cfg: dict
+) -> dict | None:
+    if name == "write_file" and cfg["writes"] and not error:
+        path, content = args.get("Path"), args.get("Content")
+        if isinstance(path, str) and isinstance(content, str):
+            return {
+                "kind": "write",
+                "path": path,
+                "content": content,
+                "append": bool(args.get("Append")),
+                "overwrite": bool(args.get("Overwrite")),
+            }
+        return None
+    if name == "read_file" and cfg["reads"] and not error:
+        path = args.get("Path")
+        if isinstance(path, str) and path:
+            return read_slice(
+                path,
+                to_int(args.get("StartLine")),
+                to_int(args.get("EndLine")),
+                cfg["read_fallback_lines"],
+            )
+        return None
+    if name == "edit_file" and cfg["edits"] and not error:
+        return build_edit_record(args)
+    if cfg["tools"]:
+        return build_tool_record(name, args, result, error)
+    return None
+
+
+def _handle_post_tool_use(payload: dict, conv_id: str, qpath: Path, cfg: dict) -> None:
+    tool_call = payload.get("toolCall") or {}
+    name = str(tool_call.get("name") or "")
+    if not name or name in set(cfg["skip_tools"]):
+        return
+    record = _record_for_tool_call(
+        name,
+        tool_call.get("args") or {},
+        payload.get("result"),
+        payload.get("error"),
+        cfg,
+    )
+    if record is None:
+        return
+    _sync_transcript_best_effort(conv_id, cfg)
+    append_stream(record, cfg, conv_id)
+    append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
+    with contextlib.suppress(Exception), qpath.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def _drain_queue_response(event: str, conv_id: str, qpath: Path, cfg: dict) -> dict:
+    _sync_transcript_best_effort(conv_id, cfg)
+    if event == "Stop" or not qpath.exists():
+        return {}
+    draining = qpath.with_suffix(f".{os.getpid()}.drain")
+    try:
+        os.replace(qpath, draining)
+    except Exception:
+        return {}
+
+    entries = []
+    try:
+        for line in draining.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                with contextlib.suppress(Exception):
+                    entries.append(json.loads(line))
+    finally:
+        with contextlib.suppress(Exception):
+            draining.unlink()
+
+    if not entries:
+        return {}
+
+    rendered = "\n\n".join(render_md_entry(e, cfg) for e in entries)
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {
+                        "source": "io-preview",
+                        "user_markdown": rendered,
+                    },
+                }
+            }
+        ]
+    }
 
 
 def main() -> None:
@@ -498,114 +624,28 @@ def main() -> None:
     conv_id = payload.get("conversationId", "")
     qpath = queue_path(conv_id)
 
+    cfg = load_config()
     if event == "SessionStart":
-        try:
+        with contextlib.suppress(FileNotFoundError):
             qpath.unlink()
-        except FileNotFoundError:
-            pass
+        if cfg["enabled"]:
+            write_pane_conv_pointer(conv_id, cfg)
         print(json.dumps({}))
         return
 
-    cfg = load_config()
     if not cfg["enabled"]:
         print(json.dumps({}))
         return
 
+    write_pane_conv_pointer(conv_id, cfg)
+
     if event == "PostToolUse":
-        tool_call = payload.get("toolCall") or {}
-        name = str(tool_call.get("name") or "")
-        if not name or name in set(cfg["skip_tools"]):
-            print(json.dumps({}))
-            return
-        args = tool_call.get("args") or {}
-        result = payload.get("result")
-        error = payload.get("error")
-
-        record = None
-        if name == "write_file" and cfg["writes"] and not error:
-            path, content = args.get("Path"), args.get("Content")
-            if isinstance(path, str) and isinstance(content, str):
-                record = {
-                    "kind": "write",
-                    "path": path,
-                    "content": content,
-                    "append": bool(args.get("Append")),
-                    "overwrite": bool(args.get("Overwrite")),
-                }
-        elif name == "read_file" and cfg["reads"] and not error:
-            path = args.get("Path")
-            if isinstance(path, str) and path:
-                record = read_slice(
-                    path,
-                    to_int(args.get("StartLine")),
-                    to_int(args.get("EndLine")),
-                    cfg["read_fallback_lines"],
-                )
-        elif name == "edit_file" and cfg["edits"] and not error:
-            record = build_edit_record(args)
-        elif cfg["tools"]:
-            record = build_tool_record(name, args, result, error)
-
-        if record is not None:
-            _sync_transcript_best_effort(conv_id, cfg)
-            append_stream(record, cfg, conv_id)
-            append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
-            try:
-                with qpath.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(record) + "\n")
-            except Exception:
-                pass
+        _handle_post_tool_use(payload, conv_id, qpath, cfg)
         print(json.dumps({}))
         return
 
     if event in ("PreInvocation", "PostInvocation", "Stop"):
-        _sync_transcript_best_effort(conv_id, cfg)
-        if event == "Stop" or not qpath.exists():
-            print(json.dumps({}))
-            return
-        draining = qpath.with_suffix(f".{os.getpid()}.drain")
-        try:
-            os.replace(qpath, draining)
-        except Exception:
-            print(json.dumps({}))
-            return
-
-        entries = []
-        try:
-            for line in draining.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    try:
-                        entries.append(json.loads(line))
-                    except Exception:
-                        pass
-        finally:
-            try:
-                draining.unlink()
-            except Exception:
-                pass
-
-        if not entries:
-            print(json.dumps({}))
-            return
-
-        rendered = "\n\n".join(render_md_entry(e, cfg) for e in entries)
-        print(
-            json.dumps(
-                {
-                    "injectSteps": [
-                        {
-                            "systemMessage": {
-                                "systemMessage": "",
-                                "metadata": {
-                                    "source": "io-preview",
-                                    "user_markdown": rendered,
-                                },
-                            }
-                        }
-                    ]
-                }
-            )
-        )
+        print(json.dumps(_drain_queue_response(event, conv_id, qpath, cfg)))
         return
 
     print(json.dumps({}))

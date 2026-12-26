@@ -65,10 +65,50 @@ def is_reuse_armed(conv_id: str) -> bool:
         return False
     path = f"/tmp/agy-reuse-freeze-{safe_id(conv_id)}.json"
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return bool(json.load(f).get("armed"))
     except Exception:
         return False
+
+
+def format_context_badge(
+    tokens: int | float | None,
+    win: int | float | None,
+    agy_pct: int | float | None,
+    warn_tokens: int,
+    alert_tokens: int,
+) -> str | None:
+    if not isinstance(tokens, (int, float)):
+        return None
+    tok_i = int(tokens)
+    true_pct = (
+        (float(tokens) / float(win)) * 100.0
+        if isinstance(win, (int, float)) and win > 0
+        else None
+    )
+    pct_suffix = (
+        f" ({true_pct:.1f}% of {fmt_tokens(int(win))})"
+        if true_pct is not None
+        else ""
+    )
+    # agy computes used_percentage against its active auto-compaction ceiling.
+    auto_compact_armed = isinstance(agy_pct, (int, float)) and float(agy_pct) >= 100.0
+    if auto_compact_armed:
+        return (
+            f"\033[1;33m⚡ CTX {fmt_tokens(tok_i)}/{fmt_tokens(alert_tokens)}"
+            f"{pct_suffix} — auto-compact next turn\033[0m"
+        )
+    if tok_i >= alert_tokens:
+        return (
+            f"\033[1;31m⚠ CTX {fmt_tokens(tok_i)}/{fmt_tokens(alert_tokens)}"
+            f"{pct_suffix} — run /compact\033[0m"
+        )
+    if tok_i >= warn_tokens:
+        return (
+            f"\033[33mctx {fmt_tokens(tok_i)}/{fmt_tokens(alert_tokens)}"
+            f"{pct_suffix}\033[0m"
+        )
+    return None
 
 
 def main():
@@ -81,6 +121,7 @@ def main():
     ctx = payload.get("context_window") or {}
     tokens = ctx.get("total_input_tokens")
     win = ctx.get("context_window_size")
+    agy_pct = ctx.get("used_percentage")
 
     true_pct = None
     if isinstance(tokens, (int, float)) and isinstance(win, (int, float)) and win > 0:
@@ -91,18 +132,9 @@ def main():
     warn_tokens, alert_tokens = load_context_config()
     parts = []
 
-    if isinstance(tokens, (int, float)):
-        tok_i = int(tokens)
-        pct_suffix = f" ({true_pct:.1f}% of {fmt_tokens(int(win))})" if true_pct is not None else ""
-        if tok_i >= alert_tokens:
-            parts.append(
-                f"\033[1;31m⚠ CTX {fmt_tokens(tok_i)}/{fmt_tokens(alert_tokens)}"
-                f"{pct_suffix} — run /compact\033[0m"
-            )
-        elif tok_i >= warn_tokens:
-            parts.append(
-                f"\033[33mctx {fmt_tokens(tok_i)}/{fmt_tokens(alert_tokens)}{pct_suffix}\033[0m"
-            )
+    ctx_badge = format_context_badge(tokens, win, agy_pct, warn_tokens, alert_tokens)
+    if ctx_badge:
+        parts.append(ctx_badge)
 
     if is_reuse_armed(conv_id):
         parts.append("\033[1;36m🔒 REUSE-FREEZE\033[0m")

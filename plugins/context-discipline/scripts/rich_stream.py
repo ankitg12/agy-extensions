@@ -212,24 +212,26 @@ def follow_jsonl(
     if once:
         return count
 
-    while True:
-        time.sleep(max(0.05, poll_s))
-        try:
-            size = jsonl_path.stat().st_size
-        except OSError:
-            continue
-        if size < offset:
-            offset = 0
-        if size == offset:
-            continue
-        with jsonl_path.open("rb") as f:
-            f.seek(offset)
-            chunk = f.read()
-        nl = chunk.rfind(b"\n")
-        if nl < 0:
-            continue
-        offset += nl + 1
-        for rec in _parse_lines(chunk[: nl + 1].decode("utf-8", errors="replace").splitlines(), include_thoughts):
-            render_record(con, rec, fold_lines=fold_lines, word_wrap=word_wrap)
-            count += 1
-    return count
+    try:
+        while True:
+            time.sleep(max(0.05, poll_s))
+            try:
+                size = jsonl_path.stat().st_size
+            except OSError:
+                continue
+            if size < offset:
+                offset = 0
+            if size == offset:
+                continue
+            with jsonl_path.open("rb") as f:
+                f.seek(offset)
+                chunk = f.read()
+            nl = chunk.rfind(b"\n")
+            if nl < 0:
+                continue
+            offset += nl + 1
+            for rec in _parse_lines(chunk[: nl + 1].decode("utf-8", errors="replace").splitlines(), include_thoughts):
+                render_record(con, rec, fold_lines=fold_lines, word_wrap=word_wrap)
+                count += 1
+    except KeyboardInterrupt:
+        return count

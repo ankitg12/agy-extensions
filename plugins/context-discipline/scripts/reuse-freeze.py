@@ -2,7 +2,6 @@
 """Antigravity CLI hook: hard reuse-freeze gate mirroring OMP reuse-freeze.ts."""
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -17,6 +16,8 @@ from turn_state import (  # noqa: E402
     clear_state,
     last_user_input_step,
     read_state,
+    state_lock,
+    update_state,
     write_state,
 )
 from turn_state import state_path as _state_path  # noqa: E402
@@ -99,23 +100,6 @@ def _selected_option_count(payload: dict) -> int:
     return max(n, matched)
 
 
-@contextlib.contextmanager
-def _state_lock(path: str):
-    """Serialize read-modify-write updates across parallel PostToolUse calls."""
-    lock_path = f"{path}.lock"
-    fd = None
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
 def _selection_count(text: str) -> int:
     """Selected-option count from a selection signal (floor handled by caller)."""
     n = 0
@@ -127,96 +111,102 @@ def _selection_count(text: str) -> int:
 
 
 def _handle_stop(payload: dict, path: str) -> dict:
-    state = read_state(path)
     fully_idle = payload.get("fullyIdle", True)
-    disarmed_step = state.get("disarmed_user_step")
-    await_search = state.get("await_search", False)
-    if state.get("disarmed_in_turn") and not fully_idle:
-        write_state(
-            path,
-            {
-                "armed": False,
-                "disarmed_in_turn": True,
-                "disarmed_user_step": disarmed_step,
-                "await_search": await_search,
-            },
-        )
-    elif disarmed_step is not None:
-        write_state(
-            path,
-            {
-                "armed": False,
-                "disarmed_in_turn": False,
-                "disarmed_user_step": disarmed_step,
-                "await_search": await_search,
-            },
-        )
-    else:
-        clear_state(path)
+    with state_lock(path):
+        state = read_state(path)
+        disarmed_step = state.get("disarmed_user_step")
+        await_search = state.get("await_search", False)
+        if state.get("disarmed_in_turn") and not fully_idle:
+            write_state(
+                path,
+                {
+                    "armed": False,
+                    "disarmed_in_turn": True,
+                    "disarmed_user_step": disarmed_step,
+                    "await_search": await_search,
+                },
+            )
+        elif disarmed_step is not None:
+            write_state(
+                path,
+                {
+                    "armed": False,
+                    "disarmed_in_turn": False,
+                    "disarmed_user_step": disarmed_step,
+                    "await_search": await_search,
+                },
+            )
+        else:
+            clear_state(path)
     return {"decision": "allow"}
 
 
 def _handle_pre_invocation(payload: dict, path: str) -> dict:
     if not is_reuse_prompt(payload.get("lastUserInput", "")):
-        state = read_state(path)
-        pending = state.get("await_search")
-        if pending:
-            # Typed selection ("5 of these" / ☑ lines) may raise the count;
-            # a plain follow-up must not wipe the post-selection gate.
-            n = _selection_count(str(payload.get("lastUserInput", "")))
-            if n > int(pending):
-                state["await_search"] = n
-                write_state(path, state)
-            return {}
-        clear_state(path)
+        with state_lock(path):
+            state = read_state(path)
+            pending = state.get("await_search")
+            if pending:
+                # Typed selection ("5 of these" / ☑ lines) may raise the count;
+                # a plain follow-up must not wipe the post-selection gate.
+                n = _selection_count(str(payload.get("lastUserInput", "")))
+                if n > int(pending):
+                    state["await_search"] = n
+                    write_state(path, state)
+                return {}
+            clear_state(path)
         return {}
-    state = read_state(path)
     cur_user_step = last_user_input_step(payload.get("transcriptPath"))
-    disarmed_step = state.get("disarmed_user_step")
-    if cur_user_step is not None and disarmed_step == cur_user_step:
-        return {}
-    if state.get("disarmed_in_turn") and (cur_user_step is None or disarmed_step is None):
-        return {}
-    write_state(
-        path,
-        {
+
+    def _arm(state: dict) -> dict | None:
+        disarmed_step = state.get("disarmed_user_step")
+        if cur_user_step is not None and disarmed_step == cur_user_step:
+            return None
+        if state.get("disarmed_in_turn") and (cur_user_step is None or disarmed_step is None):
+            return None
+        return {
             "armed": True,
             "disarmed_in_turn": False,
             "armed_user_step": cur_user_step,
-        },
-    )
+        }
+
+    update_state(path, _arm)
     return {}
 
 
 def _handle_post_tool_use(payload: dict, path: str) -> dict:
     tool_name = (payload.get("toolCall") or {}).get("name", "")
     if tool_name == "ask_question":
-        with _state_lock(path):
-            state = read_state(path)
-            if state.get("armed"):
-                user_step = state.get("armed_user_step")
-                if user_step is None:
-                    user_step = last_user_input_step(payload.get("transcriptPath"))
-                next_state: dict = {
-                    "armed": False,
-                    "disarmed_in_turn": True,
-                    "disarmed_user_step": user_step,
-                }
-                if not _is_noop_selection(payload):
-                    # Selection made: >=1 search_web required, one per selected
-                    # option when countable (DRW gate, mirrors reuse-drw-gate.ts).
-                    next_state["await_search"] = max(1, _selected_option_count(payload))
-                write_state(path, next_state)
+
+        def _on_ask(state: dict) -> dict | None:
+            if not state.get("armed"):
+                return None
+            user_step = state.get("armed_user_step")
+            if user_step is None:
+                user_step = last_user_input_step(payload.get("transcriptPath"))
+            next_state: dict = {
+                "armed": False,
+                "disarmed_in_turn": True,
+                "disarmed_user_step": user_step,
+            }
+            if not _is_noop_selection(payload):
+                # Selection made: >=1 search_web required, one per selected
+                # option when countable (DRW gate, mirrors reuse-drw-gate.ts).
+                next_state["await_search"] = max(1, _selected_option_count(payload))
+            return next_state
+
+        update_state(path, _on_ask)
     elif tool_name == "search_web":
-        with _state_lock(path):
-            state = read_state(path)
-            if state.get("await_search"):
-                remaining = int(state["await_search"]) - 1
-                if remaining > 0:
-                    state["await_search"] = remaining
-                else:
-                    state = {k: v for k, v in state.items() if k != "await_search"}
-                write_state(path, state)
+
+        def _on_search(state: dict) -> dict | None:
+            if not state.get("await_search"):
+                return None
+            remaining = int(state["await_search"]) - 1
+            if remaining > 0:
+                return {**state, "await_search": remaining}
+            return {k: v for k, v in state.items() if k != "await_search"}
+
+        update_state(path, _on_search)
     return {}
 
 

@@ -1,14 +1,74 @@
 #!/usr/bin/env python3
-"""Antigravity CLI PreToolUse/SessionStart hook: enforce OMP TTSR rules from ~/.omp/agent/rules/*.md."""
+"""Antigravity CLI PreToolUse/PreInvocation/SessionStart hook for OMP TTSR rules."""
 
+import contextlib
 import fnmatch
 import json
 import os
 import re
 import sys
+import time
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import Any
 
-DEFAULT_RULES_DIR = "~/.omp/agent/rules"
+_HOOK_DIR = str(Path(__file__).resolve().parent)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+try:
+    from latch_core import latch_allows as _core_latch_allows
+    from latch_core import resolve_repeat as _core_resolve_repeat
+    from turn_state import (
+        clear_state,
+        last_user_input_step,
+        read_state,
+        safe_id,
+        state_lock,
+        write_state,
+    )
+    from turn_state import state_path as _turn_state_path
+except Exception:  # noqa: BLE001
+
+    def safe_id(conv_id: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]", "_", conv_id or "default")
+
+    def _turn_state_path(namespace: str, conv_id: str, *, state_dir: str = "/tmp") -> str:
+        return os.path.join(state_dir, f"agy-{namespace}-{safe_id(conv_id)}.json")
+
+    @contextlib.contextmanager
+    def state_lock(_path: Any) -> Generator[None]:
+        yield
+
+    def read_state(path: Any) -> dict[str, Any]:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def write_state(path: Any, data: dict[str, Any]) -> None:
+        p = Path(path)
+        tmp = p.with_suffix(f".{os.getpid()}.tmp")
+        with contextlib.suppress(Exception):
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, p)
+
+    def clear_state(path: Any) -> None:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            Path(path).unlink()
+
+    def last_user_input_step(_path: Any) -> int | None:
+        return None
+
+    def _core_resolve_repeat(meta_mode, meta_gap, cfg_mode, cfg_gap):
+        return (str(meta_mode or cfg_mode or "after-gap").lower(), 25)
+
+    def _core_latch_allows(last, turn, mode, gap):
+        return last is None or (mode == "after-gap" and turn - last >= gap)
+
+
+DEFAULT_RULES_DIRS = ["~/.omp/agent/rules", "~/.omp/agent/rules-builtins"]
+DEFAULT_REPEAT_GAP = 25
 
 AGY_TO_OMP_TOOL = {
     "run_command": "bash",
@@ -17,18 +77,15 @@ AGY_TO_OMP_TOOL = {
     "edit_file": "edit",
     "grep_search": "grep",
     "find_by_name": "glob",
+    "search_web": "web_search",
 }
 
 SCOPE_RE = re.compile(r"^tool(?::([a-zA-Z0-9_-]+))?(?:\(([^)]+)\))?$")
 VAR_LB_RE = re.compile(r"\(\?<([=!])([^()]*?)\\s\+\)")
 
 
-def safe_id(conv_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", conv_id or "default")
-
-
 def state_path(conv_id: str) -> Path:
-    return Path(f"/tmp/agy-ttsr-{safe_id(conv_id)}.json")
+    return Path(_turn_state_path("ttsr", conv_id))
 
 
 def load_config() -> dict:
@@ -38,16 +95,28 @@ def load_config() -> dict:
     )
     defaults = {
         "enabled": True,
-        "rules_dir": DEFAULT_RULES_DIR,
-        "once_per_session": True,
+        "mode": "advisory",
+        "block_rules": [],
+        "rules_dirs": list(DEFAULT_RULES_DIRS),
+        "repeatMode": "after-gap",
+        "repeatGap": DEFAULT_REPEAT_GAP,
         "skip_rules": [],
     }
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("ttsr_gate", {})
+        raw_dirs = cfg.get("rules_dirs", cfg.get("rules_dir", defaults["rules_dirs"]))
+        if isinstance(raw_dirs, str):
+            raw_dirs = [raw_dirs]
+        mode = str(cfg.get("mode", defaults["mode"])).strip().lower()
+        if mode not in {"advisory", "block"}:
+            mode = defaults["mode"]
         return {
             "enabled": bool(cfg.get("enabled", defaults["enabled"])),
-            "rules_dir": str(cfg.get("rules_dir", defaults["rules_dir"])),
-            "once_per_session": bool(cfg.get("once_per_session", defaults["once_per_session"])),
+            "mode": mode,
+            "block_rules": [str(r) for r in cfg.get("block_rules", defaults["block_rules"])],
+            "rules_dirs": [str(d) for d in raw_dirs],
+            "repeatMode": str(cfg.get("repeatMode", defaults["repeatMode"])),
+            "repeatGap": int(cfg.get("repeatGap", defaults["repeatGap"])),
             "skip_rules": list(cfg.get("skip_rules", defaults["skip_rules"])),
         }
     except Exception:
@@ -175,12 +244,12 @@ def normalize_list(raw) -> list[str]:
 
 def compile_pattern(pat: str) -> re.Pattern | None:
     try:
-        return re.compile(pat)
+        return re.compile(pat, re.MULTILINE)
     except re.error as err:
         if "fixed-width" in str(err):
             fixed = VAR_LB_RE.sub(r"(?<\1\2 )", pat)
             try:
-                return re.compile(fixed)
+                return re.compile(fixed, re.MULTILINE)
             except re.error:
                 return None
         return None
@@ -192,10 +261,7 @@ def matches_globs(path_str: str, globs: list[str]) -> bool:
     if not path_str:
         return False
     base = os.path.basename(path_str)
-    for g in globs:
-        if fnmatch.fnmatch(path_str, g) or fnmatch.fnmatch(base, g):
-            return True
-    return False
+    return any(fnmatch.fnmatch(path_str, g) or fnmatch.fnmatch(base, g) for g in globs)
 
 
 def scope_matches(scopes: list[str], omp_tool: str, path_str: str, rule_globs: list[str]) -> bool:
@@ -249,26 +315,465 @@ def build_haystacks(tool_name: str, args: dict) -> tuple[list[str], str]:
         path_str = str(args.get("SearchPath") or args.get("Path") or "")
         haystacks.append(path_str)
         haystacks.append(json.dumps({"path": path_str, "pattern": args.get("Query") or ""}))
+    elif tool_name == "search_web":
+        query = str(args.get("query") or "")
+        domain = str(args.get("domain") or "")
+        haystacks.append(query)
+        if domain:
+            haystacks.append(domain)
+        haystacks.append(json.dumps({"query": query, "domain": domain}))
 
     haystacks.append(json.dumps(args))
     return haystacks, path_str
 
 
+DRW_CODE_EXTS = frozenset({
+    ".py", ".sh", ".bash", ".zsh", ".ts", ".tsx", ".js", ".jsx",
+    ".mjs", ".cjs", ".lua", ".go", ".rs", ".rb", ".pl",
+})
+DRW_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec|specs)/"
+    r"|(?:^|/)(?:test_[^/]+|[^/]+_(?:test|spec)\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[^/]+\.bats)$"
+)
+DRW_LINE_THRESHOLD = 30
+DRW_SEARCH_TTL_SECS = 900
+
+
+def _empty_state() -> dict:
+    return {
+        "fired_at": {},
+        "turn_index": 0,
+        "last_user_step": None,
+        "last_search_web_ts": 0.0,
+        "drw_warned_paths": set(),
+        "pending_guidance": [],
+    }
+
+
+def load_state(path: Path) -> dict:
+    state = _empty_state()
+    data = read_state(path)
+    if data:
+        fired_at = data.get("fired_at")
+        if isinstance(fired_at, dict):
+            state["fired_at"] = {str(k): int(v) for k, v in fired_at.items()}
+        state["turn_index"] = int(data.get("turn_index") or 0)
+        last_step = data.get("last_user_step")
+        state["last_user_step"] = int(last_step) if isinstance(last_step, int) else None
+        state["last_search_web_ts"] = float(data.get("last_search_web_ts") or 0.0)
+        state["drw_warned_paths"] = set(data.get("drw_warned_paths") or [])
+        raw_pending = data.get("pending_guidance")
+        if isinstance(raw_pending, list):
+            state["pending_guidance"] = [
+                {"rule": str(item["rule"]), "text": str(item["text"])}
+                for item in raw_pending
+                if isinstance(item, dict) and item.get("rule") and item.get("text")
+            ]
+    return state
+
+
+def save_state(path: Path, state: dict) -> None:
+    payload = {
+        "fired_at": {str(k): int(v) for k, v in (state.get("fired_at") or {}).items()},
+        "turn_index": int(state.get("turn_index") or 0),
+        "last_user_step": state.get("last_user_step"),
+        "last_search_web_ts": float(state.get("last_search_web_ts") or 0.0),
+        "drw_warned_paths": sorted(state.get("drw_warned_paths") or []),
+        "pending_guidance": list(state.get("pending_guidance") or []),
+    }
+    write_state(path, payload)
+
+
 def load_fired(path: Path) -> set[str]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return set(data) if isinstance(data, list) else set()
-    except Exception:
-        return set()
+    return set(load_state(path)["fired_at"])
 
 
 def save_fired(path: Path, fired: set[str]) -> None:
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    state = load_state(path)
+    state["fired_at"] = {name: int(state.get("turn_index") or 0) for name in fired}
+    save_state(path, state)
+
+
+def _advance_turn(state: dict, payload: dict) -> bool:
+    """Advance the turn counter when the transcript shows a new USER_INPUT step."""
     try:
-        tmp.write_text(json.dumps(sorted(fired)), encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception:
-        pass
+        step = last_user_input_step(payload.get("transcriptPath"))
+    except Exception:  # noqa: BLE001
+        return False
+    if step is None or step == state.get("last_user_step"):
+        return False
+    if state.get("last_user_step") is not None:
+        state["turn_index"] = int(state.get("turn_index") or 0) + 1
+    state["last_user_step"] = step
+    return True
+
+
+def _latch_allows(state: dict, cfg: dict, rule_name: str, meta: dict) -> bool:
+    """Latch policy via generated core: frontmatter wins over config (gate-spec §2)."""
+    mode, gap = _core_resolve_repeat(
+        meta.get("repeatMode"), meta.get("repeatGap"), cfg.get("repeatMode"), cfg.get("repeatGap")
+    )
+    return _core_latch_allows(
+        state["fired_at"].get(rule_name), int(state.get("turn_index") or 0), mode, gap
+    )
+
+
+def _should_block(rule_name: str, meta: dict, cfg: dict) -> bool:
+    """Resolve enforcement: frontmatter `enforce` > config `block_rules` > config `mode`."""
+    enforce = str(meta.get("enforce") or "").strip().lower()
+    if enforce == "block":
+        return True
+    if enforce == "advisory":
+        return False
+    if rule_name in set(cfg.get("block_rules") or ()):
+        return True
+    return cfg.get("mode", "advisory") == "block"
+
+
+def _queue_guidance(state: dict, rule_name: str, text: str) -> None:
+    pending: list[dict[str, str]] = state.setdefault("pending_guidance", [])
+    if any(item.get("rule") == rule_name for item in pending):
+        return
+    pending.append({"rule": rule_name, "text": text})
+
+
+def check_drw_before_new_code(
+    tool_name: str, args: dict, state: dict, cfg: dict
+) -> tuple[str | None, bool]:
+    """Check creating a new >30-line non-test code file without a recent search_web.
+
+    Returns ``(reminder_text, should_block)`` or ``(None, False)``.
+    """
+    if tool_name != "write_file":
+        return None, False
+    path_str = str(args.get("Path") or "")
+    content = str(args.get("Content") or "")
+    if not path_str or len(content.splitlines()) <= DRW_LINE_THRESHOLD:
+        return None, False
+    target = Path(os.path.expanduser(path_str))
+    if target.exists():
+        return None, False
+    if target.suffix.lower() not in DRW_CODE_EXTS:
+        return None, False
+    if DRW_TEST_PATH_RE.search(path_str):
+        return None, False
+    now = time.time()
+    if (now - float(state.get("last_search_web_ts") or 0.0)) <= DRW_SEARCH_TTL_SECS:
+        return None, False
+    warned: set[str] = state.setdefault("drw_warned_paths", set())
+    if path_str in warned:
+        return None, False
+    warned.add(path_str)
+    blocking = _should_block("drw-search-before-new-code", {}, cfg)
+    lead = (
+        f"Blocked creating new {len(content.splitlines())}-line code file `{path_str}` "
+        "without a recent DRW `search_web`."
+        if blocking
+        else f"Advisory: created new {len(content.splitlines())}-line code file `{path_str}` "
+        "(allowed on disk) without a recent DRW `search_web`."
+    )
+    tail = (
+        "3. Re-issue `write_file` only if no existing tool or small config covers the need."
+        if blocking
+        else "3. Decide whether to keep this file or replace it with an established tool."
+    )
+    reason = (
+        '<system-reminder reason="drw_search_gate" rule="drw-search-before-new-code">\n'
+        f"{lead}\n\n"
+        "1. Run `search_web` FIRST to check whether an established/Lindy OSS tool or declarative config "
+        "(e.g. `gitleaks.toml`, `docq`, `prek`) already solves this — and check `~/Notes/tools-manifest.md`.\n"
+        "2. Eagerly install ALL useful Lindy OSS CLI tools surfaced by that search (even runner-ups not chosen now) "
+        "via `brew` / `uv tool install` / `mise` / `cargo` / `npm -g`.\n"
+        f"{tail}\n"
+        "</system-reminder>"
+    )
+    return reason, blocking
+
+
+GENERIC_DOC_WORDS = frozenset({
+    "api", "cli", "com", "config", "curl", "dev", "doc", "docs", "documentation",
+    "fetch", "flag", "flags", "full", "get", "github", "gitlab", "google", "guide",
+    "help", "html", "http", "https", "index", "info", "io", "llms", "man", "manual",
+    "md", "net", "option", "options", "org", "page", "raw", "readme", "reference",
+    "schema", "site", "spec", "txt", "web", "wget", "wiki", "www",
+})
+URL_RE = re.compile(r"https?://([^\s/\"'<>]+)(/[^\s\"'<>]*)?", re.IGNORECASE)
+RULE_TOKEN_RE = re.compile(r"[a-z][a-z0-9_-]{2,}")
+
+
+def corpus_tools_dir() -> Path:
+    env = os.environ.get("DOCQ_ROOT")
+    return Path(os.path.expanduser(env)) if env else Path.home() / "corpus" / "general" / "tools"
+
+
+def rule_needs_corpus_check(meta: dict, body: str) -> bool:
+    if str(meta.get("corpusCheck", "")).lower() in {"1", "true", "yes"}:
+        return True
+    return "docq" in body or "~/corpus/general/tools" in body
+
+
+def extract_candidate_tools(
+    haystacks: list[str], conditions: list[str], existing: list[str]
+) -> list[str]:
+    """Derive candidate tool names from live docsets, rule regexes, and URLs in haystacks."""
+    candidates: set[str] = set()
+    for d in existing:
+        low = d.lower()
+        candidates.add(low)
+        stripped = re.sub(r"-(docs|manual|guide)$", "", low)
+        if stripped and stripped not in GENERIC_DOC_WORDS:
+            candidates.add(stripped)
+            first = stripped.split("-")[0]
+            if len(first) >= 3 and first not in GENERIC_DOC_WORDS:
+                candidates.add(first)
+
+    for cond in conditions:
+        # Strip inline regex flags like (?i) and escape sequences like \b, \s, \.
+        cleaned = re.sub(r"\(\?[a-zA-Z-]+\)|\\[a-zA-Z.]", " ", cond)
+        for tok in RULE_TOKEN_RE.findall(cleaned.lower()):
+            if tok not in GENERIC_DOC_WORDS:
+                candidates.add(tok)
+
+    blob = "\n".join(haystacks)
+    for m in URL_RE.finditer(blob):
+        host = m.group(1).lower().split(":")[0]
+        path_parts = [p.lower() for p in (m.group(2) or "").split("/") if p]
+        if host == "github.com" and len(path_parts) >= 2:
+            repo = re.sub(r"\.git$", "", path_parts[1])
+            if len(repo) >= 2 and repo not in GENERIC_DOC_WORDS:
+                candidates.add(repo)
+        else:
+            for label in host.split("."):
+                if len(label) >= 3 and label not in GENERIC_DOC_WORDS:
+                    candidates.add(label)
+                    break
+
+    low_blob = blob.lower()
+    matched = [
+        t for t in sorted(candidates, key=lambda s: (-len(s), s))
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(t)}(?![a-z0-9_-])", low_blob)
+    ]
+    # Drop shorter prefixes already covered by a more specific matched name (e.g. karabiner vs karabiner-elements)
+    deduped: list[str] = []
+    for t in matched:
+        if any(other != t and (other.startswith(f"{t}-") or other.startswith(f"{t}.")) for other in deduped):
+            continue
+        deduped.append(t)
+    return sorted(deduped)
+
+
+def corpus_status_note(haystacks: list[str], conditions: list[str]) -> str:
+    """Report which matched tools already exist in ~/corpus/general/tools/ vs need docq get."""
+    tools_dir = corpus_tools_dir()
+    existing = sorted(p.name for p in tools_dir.iterdir() if p.is_dir()) if tools_dir.is_dir() else []
+    mentioned = extract_candidate_tools(haystacks, conditions, existing)
+    if not mentioned:
+        return ""
+    lines = []
+    for tool in mentioned:
+        hits = [
+            d for d in existing
+            if d.lower() == tool or d.lower().startswith(f"{tool}-")
+        ]
+        if hits:
+            lines.append(
+                f"- `{tool}` IS ALREADY MIRRORED at `~/corpus/general/tools/{hits[0]}/` — grep it locally instead of fetching from the web."
+            )
+        else:
+            lines.append(
+                f"- `{tool}` is MISSING from `~/corpus/general/tools/` — run `docq get <official-docs-url> --name {tool}` NOW before pivoting to other tools."
+            )
+    return "\n\nLive corpus check:\n" + "\n".join(lines)
+
+
+def _match_rule_file(
+    rule_file: Path,
+    *,
+    omp_tool: str,
+    path_str: str,
+    haystacks: list[str],
+) -> tuple[dict, str, list[str]] | None:
+    try:
+        text = rule_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    meta, body = parse_frontmatter(text)
+    conditions = normalize_list(meta.get("condition"))
+    scopes = normalize_scopes(meta.get("scope"))
+    if not conditions or not scopes:
+        return None
+    globs = normalize_list(meta.get("globs"))
+    if not scope_matches(scopes, omp_tool, path_str, globs):
+        return None
+    for cond in conditions:
+        rx = compile_pattern(cond)
+        if rx is not None and any(rx.search(h) for h in haystacks):
+            return meta, body, conditions
+    return None
+
+
+def _iter_rule_files(rules_dirs: list[str], skip: set[str]) -> Iterator[Path]:
+    seen: set[str] = set()
+    for rules_dir in rules_dirs:
+        base = Path(os.path.expanduser(rules_dir))
+        if not base.is_dir():
+            continue
+        for rule_file in sorted(base.glob("*.md")):
+            rule_name = rule_file.stem
+            if rule_name in skip or rule_name in seen:
+                continue
+            seen.add(rule_name)
+            yield rule_file
+
+
+def _format_rule_reminder(
+    rule_name: str,
+    rule_file: Path,
+    tool_name: str,
+    body: str,
+    extra: str,
+    *,
+    blocking: bool,
+) -> str:
+    kind = "rule_violation" if blocking else "rule_guidance"
+    lead = (
+        f"A user-defined TTSR rule matched this `{tool_name}` call. "
+        "Follow the rule below on your corrected call and subsequent steps."
+        if blocking
+        else f"Advisory guidance: a user-defined TTSR rule matched your `{tool_name}` call "
+        "(the call was allowed). Follow the rule below on subsequent steps."
+    )
+    return (
+        f'<system-reminder reason="{kind}" rule="{rule_name}" path="{rule_file}">\n'
+        f"{lead}\n\n"
+        f"{body}{extra}\n"
+        f"</system-reminder>"
+    )
+
+
+def _handle_pre_invocation(spath: Path) -> dict:
+    """Drain queued advisory guidance and inject it before the next model step."""
+    with state_lock(spath):
+        state = load_state(spath)
+        pending = state.get("pending_guidance") or []
+        if not pending:
+            return {}
+        state["pending_guidance"] = []
+        save_state(spath, state)
+    combined = "\n\n".join(item["text"] for item in pending)
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": combined,
+                    "metadata": {"source": "ttsr-tool-gate"},
+                }
+            }
+        ]
+    }
+
+
+def _eval_rule_hits(
+    cfg: dict,
+    state: dict,
+    *,
+    omp_tool: str,
+    tool_name: str,
+    path_str: str,
+    haystacks: list[str],
+    skip: set[str],
+) -> tuple[bool, dict | None]:
+    dirty = False
+    for rule_file in _iter_rule_files(cfg["rules_dirs"], skip):
+        hit = _match_rule_file(
+            rule_file, omp_tool=omp_tool, path_str=path_str, haystacks=haystacks
+        )
+        if hit is None:
+            continue
+        rule_name = rule_file.stem
+        meta, body, conditions = hit
+        if not _latch_allows(state, cfg, rule_name, meta):
+            continue
+        state["fired_at"][rule_name] = int(state.get("turn_index") or 0)
+        dirty = True
+        extra = (
+            corpus_status_note(haystacks, conditions)
+            if rule_needs_corpus_check(meta, body)
+            else ""
+        )
+        blocking = _should_block(rule_name, meta, cfg)
+        reason = _format_rule_reminder(
+            rule_name, rule_file, tool_name, body, extra, blocking=blocking
+        )
+        if blocking:
+            return True, {"decision": "deny", "reason": reason}
+        _queue_guidance(state, rule_name, reason)
+    return dirty, None
+
+
+def _evaluate_pre_tool_use(payload: dict, spath: Path, cfg: dict) -> dict:
+    tool_call = payload.get("toolCall") or {}
+    tool_name = str(tool_call.get("name") or "")
+    omp_tool = AGY_TO_OMP_TOOL.get(tool_name)
+    if not omp_tool:
+        return {"decision": "allow"}
+
+    args = tool_call.get("args") or {}
+    haystacks, path_str = build_haystacks(tool_name, args)
+    skip = set(cfg["skip_rules"])
+
+    with state_lock(spath):
+        state = load_state(spath)
+        dirty = _advance_turn(state, payload)
+
+        if tool_name == "search_web":
+            state["last_search_web_ts"] = time.time()
+            dirty = True
+
+        if "drw-search-before-new-code" not in skip:
+            drw_reason, drw_block = check_drw_before_new_code(tool_name, args, state, cfg)
+            if drw_reason is not None:
+                dirty = True
+                if drw_block:
+                    save_state(spath, state)
+                    return {"decision": "deny", "reason": drw_reason}
+                _queue_guidance(state, "drw-search-before-new-code", drw_reason)
+
+        rules_dirty, deny = _eval_rule_hits(
+            cfg,
+            state,
+            omp_tool=omp_tool,
+            tool_name=tool_name,
+            path_str=path_str,
+            haystacks=haystacks,
+            skip=skip,
+        )
+        if dirty or rules_dirty:
+            save_state(spath, state)
+        if deny is not None:
+            return deny
+
+    return {"decision": "allow"}
+
+
+def evaluate_payload(payload: dict) -> dict:
+    event = payload.get("hookEventName", "")
+    conv_id = payload.get("conversationId", "")
+    spath = state_path(conv_id)
+
+    if event == "SessionStart":
+        with state_lock(spath):
+            clear_state(spath)
+        return {}
+
+    cfg = load_config()
+    if not cfg["enabled"]:
+        return {"decision": "allow"} if event == "PreToolUse" else {}
+
+    if event == "PreInvocation":
+        return _handle_pre_invocation(spath)
+
+    return _evaluate_pre_tool_use(payload, spath, cfg)
 
 
 def main() -> None:
@@ -277,84 +782,7 @@ def main() -> None:
     except Exception:
         print(json.dumps({"decision": "allow"}))
         return
-
-    event = payload.get("hookEventName", "")
-    conv_id = payload.get("conversationId", "")
-    spath = state_path(conv_id)
-
-    if event == "SessionStart":
-        try:
-            spath.unlink()
-        except FileNotFoundError:
-            pass
-        print(json.dumps({}))
-        return
-
-    cfg = load_config()
-    if not cfg["enabled"]:
-        print(json.dumps({"decision": "allow"}))
-        return
-
-    tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "")
-    omp_tool = AGY_TO_OMP_TOOL.get(tool_name)
-    if not omp_tool:
-        print(json.dumps({"decision": "allow"}))
-        return
-
-    rules_dir = Path(os.path.expanduser(cfg["rules_dir"]))
-    if not rules_dir.is_dir():
-        print(json.dumps({"decision": "allow"}))
-        return
-
-    args = tool_call.get("args") or {}
-    haystacks, path_str = build_haystacks(tool_name, args)
-    fired = load_fired(spath) if cfg["once_per_session"] else set()
-    skip = set(cfg["skip_rules"])
-
-    for rule_file in sorted(rules_dir.glob("*.md")):
-        rule_name = rule_file.stem
-        if rule_name in skip or rule_name in fired:
-            continue
-        try:
-            text = rule_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        meta, body = parse_frontmatter(text)
-        conditions = normalize_list(meta.get("condition"))
-        if not conditions:
-            continue
-        scopes = normalize_scopes(meta.get("scope"))
-        if not scopes:
-            continue
-        globs = normalize_list(meta.get("globs"))
-        if not scope_matches(scopes, omp_tool, path_str, globs):
-            continue
-
-        matched = False
-        for cond in conditions:
-            rx = compile_pattern(cond)
-            if rx is None:
-                continue
-            if any(rx.search(h) for h in haystacks):
-                matched = True
-                break
-
-        if matched:
-            if cfg["once_per_session"]:
-                fired.add(rule_name)
-                save_fired(spath, fired)
-            reason = (
-                f'<system-reminder reason="rule_violation" rule="{rule_name}" path="{rule_file}">\n'
-                f"A user-defined TTSR rule matched this `{tool_name}` call. "
-                f"Follow the rule below on your corrected call and subsequent steps.\n\n"
-                f"{body}\n"
-                f"</system-reminder>"
-            )
-            print(json.dumps({"decision": "deny", "reason": reason}))
-            return
-
-    print(json.dumps({"decision": "allow"}))
+    print(json.dumps(evaluate_payload(payload)))
 
 
 if __name__ == "__main__":

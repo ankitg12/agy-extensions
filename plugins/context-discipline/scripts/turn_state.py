@@ -11,10 +11,15 @@ re-fire on wakeups. Tracking the latest `USER_INPUT` `step_index` prevents that.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
+from collections.abc import Callable, Generator
 from typing import Any
+
+PathLike = str | os.PathLike[str]
 
 
 def safe_id(conv_id: str) -> str:
@@ -25,7 +30,24 @@ def state_path(namespace: str, conv_id: str, *, state_dir: str = "/tmp") -> str:
     return os.path.join(state_dir, f"agy-{namespace}-{safe_id(conv_id)}.json")
 
 
-def read_state(path: str) -> dict[str, Any]:
+@contextlib.contextmanager
+def state_lock(path: PathLike) -> Generator[None]:
+    """Serialize read-modify-write updates across concurrent hook invocations."""
+    lock_path = f"{os.fspath(path)}.lock"
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def read_state(path: PathLike) -> dict[str, Any]:
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -34,17 +56,34 @@ def read_state(path: str) -> dict[str, Any]:
         return {}
 
 
-def write_state(path: str, data: dict[str, Any]) -> None:
-    tmp = f"{path}.{os.getpid()}.tmp"
+def write_state(path: PathLike, data: dict[str, Any]) -> None:
+    path_str = os.fspath(path)
+    tmp = f"{path_str}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
-        os.replace(tmp, path)
+        os.replace(tmp, path_str)
     except Exception:
         pass
 
 
-def clear_state(path: str) -> None:
+def update_state(
+    path: PathLike,
+    mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """Atomically read, mutate, and write a JSON state file under an exclusive flock.
+
+    If *mutator* returns ``None``, the file is left untouched (no-op).
+    """
+    with state_lock(path):
+        current = read_state(path)
+        updated = mutator(current)
+        if updated is not None:
+            write_state(path, updated)
+        return updated
+
+
+def clear_state(path: PathLike) -> None:
     try:
         os.remove(path)
     except FileNotFoundError:
@@ -87,11 +126,54 @@ def claim_user_turn(namespace: str, payload: dict[str, Any]) -> bool:
         return True
     conv_id = str(payload.get("conversationId") or "default")
     path = state_path(namespace, conv_id)
-    state = read_state(path)
-    if state.get("last_fired_user_step") == user_step:
-        return False
-    write_state(path, {"last_fired_user_step": user_step})
-    return True
+    claimed = False
+
+    def _claim(state: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal claimed
+        if state.get("last_fired_user_step") == user_step:
+            return None
+        claimed = True
+        return {"last_fired_user_step": user_step}
+
+    update_state(path, _claim)
+    return claimed
+
+
+def _reset_ttsr(ttsr: dict[str, Any]) -> dict[str, Any] | None:
+    if not (ttsr.get("fired_at") or ttsr.get("drw_warned_paths") or ttsr.get("pending_guidance")):
+        return None
+    return {
+        "fired_at": {},
+        "turn_index": int(ttsr.get("turn_index") or 0),
+        "last_user_step": ttsr.get("last_user_step"),
+        "last_search_web_ts": float(ttsr.get("last_search_web_ts") or 0.0),
+        "drw_warned_paths": [],
+        "pending_guidance": [],
+    }
+
+
+def _reset_ask(ask: dict[str, Any]) -> dict[str, Any] | None:
+    if not (ask.get("asked") or ask.get("nudged")):
+        return None
+    return {"asked": False, "nudged": False}
+
+
+def _reset_reuse(reuse: dict[str, Any]) -> dict[str, Any] | None:
+    if not (reuse.get("armed") or reuse.get("disarmed_in_turn")):
+        return None
+    new_reuse: dict[str, Any] = {"armed": False, "disarmed_in_turn": False}
+    if reuse.get("disarmed_user_step") is not None:
+        new_reuse["disarmed_user_step"] = reuse["disarmed_user_step"]
+    return new_reuse
+
+
+_REARM_SPECS: tuple[
+    tuple[str, str, Callable[[dict[str, Any]], dict[str, Any] | None]], ...
+] = (
+    ("ttsr", "ttsr-tool-gate", _reset_ttsr),
+    ("ask-gate", "ask-gate", _reset_ask),
+    ("reuse-freeze", "reuse-freeze", _reset_reuse),
+)
 
 
 def rearm_on_compaction(conv_id: str, *, state_dir: str | None = None) -> list[str]:
@@ -103,38 +185,16 @@ def rearm_on_compaction(conv_id: str, *, state_dir: str | None = None) -> list[s
     """
     base_dir = state_dir or "/tmp"
     rearmed: list[str] = []
+    for namespace, label, reset_fn in _REARM_SPECS:
+        path = state_path(namespace, conv_id, state_dir=base_dir)
+        if not os.path.exists(path):
+            continue
 
-    ttsr_path = state_path("ttsr", conv_id, state_dir=base_dir)
-    if os.path.exists(ttsr_path):
-        ttsr = read_state(ttsr_path)
-        if ttsr.get("fired_at") or ttsr.get("drw_warned_paths"):
-            write_state(
-                ttsr_path,
-                {
-                    "fired_at": {},
-                    "turn_index": int(ttsr.get("turn_index") or 0),
-                    "last_user_step": ttsr.get("last_user_step"),
-                    "last_search_web_ts": float(ttsr.get("last_search_web_ts") or 0.0),
-                    "drw_warned_paths": [],
-                },
-            )
-            rearmed.append("ttsr-tool-gate")
+        def _mutator(state: dict[str, Any], _fn=reset_fn, _label=label) -> dict[str, Any] | None:
+            updated = _fn(state)
+            if updated is not None:
+                rearmed.append(_label)
+            return updated
 
-    ask_path = state_path("ask-gate", conv_id, state_dir=base_dir)
-    if os.path.exists(ask_path):
-        ask = read_state(ask_path)
-        if ask.get("asked") or ask.get("nudged"):
-            write_state(ask_path, {"asked": False, "nudged": False})
-            rearmed.append("ask-gate")
-
-    reuse_path = state_path("reuse-freeze", conv_id, state_dir=base_dir)
-    if os.path.exists(reuse_path):
-        reuse = read_state(reuse_path)
-        if reuse.get("armed") or reuse.get("disarmed_in_turn"):
-            new_reuse: dict[str, Any] = {"armed": False, "disarmed_in_turn": False}
-            if reuse.get("disarmed_user_step") is not None:
-                new_reuse["disarmed_user_step"] = reuse["disarmed_user_step"]
-            write_state(reuse_path, new_reuse)
-            rearmed.append("reuse-freeze")
-
+        update_state(path, _mutator)
     return rearmed

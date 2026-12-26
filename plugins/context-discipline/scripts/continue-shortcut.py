@@ -6,6 +6,12 @@ import os
 import sys
 from pathlib import Path
 
+HOOK_DIR = str(Path(__file__).resolve().parent)
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)
+
+from turn_state import claim_user_turn  # noqa: E402
+
 DEFAULT_SHORTCUTS = [".", "c"]
 DEFAULT_PROMPT = (
     "User submitted the continue shortcut ('{shortcut}'). "
@@ -60,6 +66,10 @@ def main() -> None:
 
     text = raw.strip()
     if text not in shortcuts:
+        print(json.dumps({}))
+        return
+
+    if not claim_user_turn("continue-shortcut", payload):
         print(json.dumps({}))
         return
 

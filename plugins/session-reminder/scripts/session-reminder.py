@@ -10,11 +10,12 @@ from pathlib import Path
 
 DEFAULT_REMINDERS = [
     {
-        "name": "checkpoint",
+        "name": "lsq-log",
         "interval_minutes": 10,
         "message": (
-            "10m checkpoint: record a brief 1-line progress note for any meaningful "
-            "work completed since the last checkpoint."
+            "10m checkpoint: append a concise 1-line Logseq journal entry for meaningful "
+            "work since the last log via `lsq -a \"<agent> [<host>:<id8>] — <summary>\"` "
+            "only (never edit journal files directly)."
         ),
     }
 ]
@@ -40,7 +41,7 @@ def load_reminders() -> list[dict]:
 
 def read_json(path: str) -> dict:
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
             return data if isinstance(data, dict) else {}
     except Exception:

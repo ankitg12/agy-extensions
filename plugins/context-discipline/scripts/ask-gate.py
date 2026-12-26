@@ -7,11 +7,13 @@ import re
 import sys
 from pathlib import Path
 
+HOOK_DIR = str(Path(__file__).resolve().parent)
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)
+
+from turn_state import state_path, update_state  # noqa: E402
+
 BOOKKEEPING_TOOLS = {"update_steps"}
-
-
-def safe_id(conv_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", conv_id or "default")
 
 
 def load_config() -> tuple[bool, bool]:
@@ -50,23 +52,57 @@ def rewrite_multiselect(questions: list) -> tuple[list, bool]:
     return out, changed
 
 
-def read_json(path: str) -> dict:
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def _handle_pre_tool_use(payload: dict, force_multiselect: bool) -> dict:
+    tool_call = payload.get("toolCall") or {}
+    if tool_call.get("name") == "ask_question" and force_multiselect:
+        questions = (tool_call.get("args") or {}).get("questions")
+        if isinstance(questions, list):
+            new_questions, changed = rewrite_multiselect(questions)
+            if changed:
+                return {"decision": "allow", "overwrite": {"questions": new_questions}}
+    return {"decision": "allow"}
 
 
-def write_json(path: str, data: dict) -> None:
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, path)
-    except Exception:
-        pass
+def _handle_post_tool_use(payload: dict, state_file: str) -> dict:
+    tool_name = (payload.get("toolCall") or {}).get("name", "")
+    if tool_name == "ask_question":
+        update_state(state_file, lambda _s: {"asked": True, "nudged": False})
+    elif tool_name and tool_name not in BOOKKEEPING_TOOLS:
+        update_state(state_file, lambda s: {"asked": False, "nudged": bool(s.get("nudged"))})
+    return {}
+
+
+def _handle_stop(payload: dict, state_file: str) -> dict:
+    reason = payload.get("terminationReason", "")
+    fully_idle = payload.get("fullyIdle", True)
+    continuation_active = payload.get("continuationActive", False)
+
+    if reason != "NO_TOOL_CALL" or not fully_idle:
+        if not continuation_active:
+            update_state(state_file, lambda _s: {"asked": False, "nudged": False})
+        return {"decision": "allow"}
+
+    should_nudge = False
+
+    def _on_stop(state: dict) -> dict:
+        nonlocal should_nudge
+        if state.get("asked") or (continuation_active and state.get("nudged")):
+            return {"asked": False, "nudged": False}
+        should_nudge = True
+        return {"asked": False, "nudged": True}
+
+    update_state(state_file, _on_stop)
+    if not should_nudge:
+        return {"decision": "allow"}
+    return {
+        "decision": "continue",
+        "reason": (
+            "Before finishing this turn, call `ask_question` with 2-4 concrete "
+            "next-step options (put the recommended option first prefixed with "
+            "'(Recommended)', and include a 'Done / nothing else' option) so the "
+            "user can click to proceed."
+        ),
+    }
 
 
 def main():
@@ -86,60 +122,16 @@ def main():
         return
 
     if event == "PreToolUse":
-        tool_call = payload.get("toolCall") or {}
-        if tool_call.get("name") == "ask_question" and force_multiselect:
-            args = tool_call.get("args") or {}
-            questions = args.get("questions")
-            if isinstance(questions, list):
-                new_questions, changed = rewrite_multiselect(questions)
-                if changed:
-                    print(json.dumps({
-                        "decision": "allow",
-                        "overwrite": {"questions": new_questions},
-                    }))
-                    return
-        print(json.dumps({"decision": "allow"}))
+        print(json.dumps(_handle_pre_tool_use(payload, force_multiselect)))
         return
 
-    state_file = f"/tmp/agy-ask-gate-{safe_id(conv_id)}.json"
-
+    state_file = state_path("ask-gate", conv_id)
     if event == "PostToolUse":
-        tool_name = (payload.get("toolCall") or {}).get("name", "")
-        if tool_name == "ask_question":
-            write_json(state_file, {"asked": True})
-        elif tool_name and tool_name not in BOOKKEEPING_TOOLS:
-            write_json(state_file, {"asked": False})
-        print(json.dumps({}))
+        print(json.dumps(_handle_post_tool_use(payload, state_file)))
         return
-
     if event == "Stop":
-        reason = payload.get("terminationReason", "")
-        fully_idle = payload.get("fullyIdle", True)
-        continuation_active = payload.get("continuationActive", False)
-
-        if reason != "NO_TOOL_CALL" or not fully_idle or continuation_active:
-            if continuation_active:
-                write_json(state_file, {"asked": False})
-            print(json.dumps({"decision": "allow"}))
-            return
-
-        state = read_json(state_file)
-        if state.get("asked"):
-            write_json(state_file, {"asked": False})
-            print(json.dumps({"decision": "allow"}))
-            return
-
-        print(json.dumps({
-            "decision": "continue",
-            "reason": (
-                "Before finishing this turn, call `ask_question` with 2-4 concrete "
-                "next-step options (put the recommended option first prefixed with "
-                "'(Recommended)', and include a 'Done / nothing else' option) so the "
-                "user can click to proceed."
-            ),
-        }))
+        print(json.dumps(_handle_stop(payload, state_file)))
         return
-
     print(json.dumps({}))
 
 

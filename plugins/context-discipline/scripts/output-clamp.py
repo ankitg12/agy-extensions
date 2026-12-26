@@ -18,6 +18,7 @@ from pathlib import Path
 
 GUARD_CONFIG = Path.home() / ".gemini/config/agy-guard.json"
 DEFAULT_SKIP = ["read_file", "write_file", "edit_file", "ask_question", "update_steps"]
+DEFAULT_ALWAYS_SPILL = ["search_web"]
 MAX_SPILL_FILES = 200
 
 
@@ -30,11 +31,14 @@ def load_config() -> dict:
         "tail_lines": 85,
         "spill_dir": "/tmp/agy-tool-outputs",
         "skip_tools": list(DEFAULT_SKIP),
+        "always_spill_tools": list(DEFAULT_ALWAYS_SPILL),
+        "wezterm_popup": True,
         "per_tool": {},
     }
+    cfg_path = Path(os.environ.get("AGY_GUARD_CONFIG") or GUARD_CONFIG)
     try:
-        if GUARD_CONFIG.exists():
-            raw = json.loads(GUARD_CONFIG.read_text(encoding="utf-8"))
+        if cfg_path.exists():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
             oc = raw.get("output_clamp")
             if isinstance(oc, dict):
                 cfg["enabled"] = bool(oc.get("enabled", cfg["enabled"]))
@@ -45,6 +49,10 @@ def load_config() -> dict:
                     cfg["spill_dir"] = oc["spill_dir"]
                 if isinstance(oc.get("skip_tools"), list):
                     cfg["skip_tools"] = [str(x) for x in oc["skip_tools"]]
+                if isinstance(oc.get("always_spill_tools"), list):
+                    cfg["always_spill_tools"] = [str(x) for x in oc["always_spill_tools"]]
+                if "wezterm_popup" in oc:
+                    cfg["wezterm_popup"] = bool(oc["wezterm_popup"])
                 if isinstance(oc.get("per_tool"), dict):
                     cfg["per_tool"] = oc["per_tool"]
     except Exception:
@@ -81,7 +89,10 @@ def spill_raw(spill_dir: Path, conv_id: str, step_idx, tool_name: str, raw: str)
     spill_dir.mkdir(parents=True, exist_ok=True)
     # Opportunistic cleanup to keep /tmp bounded.
     try:
-        files = sorted(spill_dir.glob("*.txt"), key=lambda p: p.stat().st_mtime)
+        files = sorted(
+            [p for p in spill_dir.iterdir() if p.suffix in (".txt", ".md")],
+            key=lambda p: p.stat().st_mtime,
+        )
         if len(files) >= MAX_SPILL_FILES:
             for old in files[: len(files) - MAX_SPILL_FILES + 20]:
                 old.unlink(missing_ok=True)
@@ -92,7 +103,8 @@ def spill_raw(spill_dir: Path, conv_id: str, step_idx, tool_name: str, raw: str)
     safe_tool = re.sub(r"[^A-Za-z0-9_-]", "_", tool_name)[:32] or "tool"
     ts = int(time.time() * 1000) % 1000000
     step_tag = f"s{step_idx}" if step_idx is not None else "s0"
-    path = spill_dir / f"{safe_conv}-{step_tag}-{safe_tool}-{ts}.txt"
+    ext = ".md" if tool_name == "search_web" else ".txt"
+    path = spill_dir / f"{safe_conv}-{step_tag}-{safe_tool}-{ts}{ext}"
     path.write_text(raw, encoding="utf-8", errors="replace")
     return path
 
@@ -127,6 +139,12 @@ def clamp_text(raw: str, max_lines: int, max_bytes: int, head_lines: int, tail_l
     return out, True
 
 
+SEARCH_WEB_INSTALL_REMINDER = (
+    "\n[drw-install: eagerly install ALL Lindy/established OSS CLI tools identified above "
+    "(even runner-ups not chosen for this task) via brew / uv tool install / mise / cargo / npm -g.]"
+)
+
+
 def main() -> None:
     try:
         payload = json.load(sys.stdin)
@@ -157,7 +175,8 @@ def main() -> None:
 
     max_lines, max_bytes, head_lines, tail_lines = limits_for(name, cfg)
     clamped, changed = clamp_text(raw, max_lines, max_bytes, head_lines, tail_lines)
-    if not changed:
+    always_spill = name in set(cfg["always_spill_tools"])
+    if not changed and not always_spill:
         print(json.dumps({}))
         return
 
@@ -168,7 +187,38 @@ def main() -> None:
         spill_path = spill_raw(spill_dir, conv_id, step_idx, name, raw)
         spill_note = f"Full output saved to {spill_path} — inspect with rg or bounded read_file."
     except OSError:
+        spill_path = None
         spill_note = "Could not spill full output to disk."
+
+    extra_note = SEARCH_WEB_INSTALL_REMINDER if name == "search_web" else ""
+    if name == "search_web" and spill_path is not None and cfg.get("wezterm_popup"):
+        try:
+            hook_dir = str(Path(__file__).resolve().parent)
+            if hook_dir not in sys.path:
+                sys.path.insert(0, hook_dir)
+            import agy_viewer
+
+            agy_viewer.notify_search_result(spill_path, conv_id)
+        except Exception:
+            pass
+
+    if not changed:
+        if spill_path is None:
+            if extra_note:
+                print(json.dumps({"overwriteResult": raw + extra_note}))
+            else:
+                print(json.dumps({}))
+            return
+        print(
+            json.dumps(
+                {
+                    "overwriteResult": raw
+                    + f"\n\n[output-clamp: saved {name} output to {spill_path}]"
+                    + extra_note
+                }
+            )
+        )
+        return
 
     orig_lines = len(raw.splitlines())
     orig_kb = len(raw.encode("utf-8")) / 1024.0
@@ -177,6 +227,7 @@ def main() -> None:
     footer = (
         f"\n\n[output-clamp: {name} truncated {orig_lines}L/{orig_kb:.1f}KB → "
         f"{kept_lines}L/{kept_kb:.1f}KB. {spill_note}]"
+        + extra_note
     )
     print(json.dumps({"overwriteResult": clamped + footer}))
 
