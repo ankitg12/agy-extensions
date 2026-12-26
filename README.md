@@ -35,9 +35,18 @@ done
 Every plugin ships a bundled 1:1 `assets/logo.svg` and passes strict validation with zero warnings or notes:
 
 ```bash
+# Validate all 6 local plugin directories
 for p in context-discipline compaction-hooks ttsr-rules io-viewer ux-ergonomics session-reminder; do
   agy plugin validate "./plugins/$p" --strict
 done
+
+# Validate the entire published release catalog (downloads + verifies sha256)
+agy plugin validate ./marketplace.json --strict
 ```
 
-> **Marketplace catalog note:** `agy plugin validate marketplace.json` requires remote `https://` `.zip` archives pinned with `sha256` digests (it rejects local directory paths and `file://` URLs). Generate `marketplace.json` when publishing versioned `.zip` assets to GitHub Releases.
+## Release packaging
+
+```bash
+python3 scripts/package_release.py --tag v0.1.0
+gh release create v0.1.0 dist/*.zip --title "v0.1.0" --generate-notes
+```
