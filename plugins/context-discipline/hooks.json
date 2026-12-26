@@ -42,7 +42,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "ask_question",
+        "matcher": "ask_question|search_web",
         "hooks": [
           {
             "type": "command",

@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
 """Antigravity CLI hook: hard reuse-freeze gate mirroring OMP reuse-freeze.ts."""
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import sys
+from pathlib import Path
+
+HOOK_DIR = str(Path(__file__).resolve().parent)
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)
+
+from turn_state import (  # noqa: E402
+    clear_state,
+    last_user_input_step,
+    read_state,
+    write_state,
+)
+from turn_state import state_path as _state_path  # noqa: E402
 
 REUSE_RE = re.compile(r"^\s*/reuse(?:\s|$)", re.IGNORECASE)
 REUSE_MARKER = "Enter **context-reuse mode**"
@@ -15,8 +30,7 @@ SKILL_PATH = os.path.realpath(
 
 
 def state_path(conv_id: str) -> str:
-    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", conv_id or "default")
-    return f"/tmp/agy-reuse-freeze-{safe_id}.json"
+    return _state_path("reuse-freeze", conv_id)
 
 
 def is_reuse_prompt(text) -> bool:
@@ -25,32 +39,191 @@ def is_reuse_prompt(text) -> bool:
     return bool(REUSE_RE.search(text)) or (REUSE_MARKER in text)
 
 
-def read_state(path: str) -> dict:
+OF_THESE_RE = re.compile(r"(\d+)\s+of\s+(?:these|them|the above)", re.IGNORECASE)
+NOOP_SELECTION_RE = re.compile(
+    r"^(?:\(recommended\)\s*)?(?:user skipped|wrap up\s*/\s*close session|done\s*/\s*nothing else)$",
+    re.IGNORECASE,
+)
+
+
+def _is_noop_selection(payload: dict) -> bool:
+    """True when ask_question result is strictly skip / wrap-up / done."""
+    raw = payload.get("result")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    answers: list[str] = []
+    for line in raw.splitlines():
+        m = re.match(r"^\s*A\d+:\s*(.+?)\s*$", line)
+        if m:
+            answers.append(m.group(1).strip())
+    if not answers:
+        return False
+    return all(bool(NOOP_SELECTION_RE.match(a)) for a in answers)
+
+
+@contextlib.contextmanager
+def _state_lock(path: str):
+    """Serialize read-modify-write updates across parallel PostToolUse calls."""
+    lock_path = f"{path}.lock"
+    fd = None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _selection_count(text: str) -> int:
+    """Selected-option count from a selection signal (floor handled by caller)."""
+    n = 0
+    m = OF_THESE_RE.search(text)
+    if m:
+        n = max(n, int(m.group(1)))
+    n = max(n, text.count("☑"))
+    return n
+
+
+def _handle_stop(payload: dict, path: str) -> dict:
+    state = read_state(path)
+    fully_idle = payload.get("fullyIdle", True)
+    disarmed_step = state.get("disarmed_user_step")
+    await_search = state.get("await_search", False)
+    if state.get("disarmed_in_turn") and not fully_idle:
+        write_state(
+            path,
+            {
+                "armed": False,
+                "disarmed_in_turn": True,
+                "disarmed_user_step": disarmed_step,
+                "await_search": await_search,
+            },
+        )
+    elif disarmed_step is not None:
+        write_state(
+            path,
+            {
+                "armed": False,
+                "disarmed_in_turn": False,
+                "disarmed_user_step": disarmed_step,
+                "await_search": await_search,
+            },
+        )
+    else:
+        clear_state(path)
+    return {"decision": "allow"}
+
+
+def _handle_pre_invocation(payload: dict, path: str) -> dict:
+    if not is_reuse_prompt(payload.get("lastUserInput", "")):
+        state = read_state(path)
+        pending = state.get("await_search")
+        if pending:
+            # Typed selection ("5 of these" / ☑ lines) may raise the count;
+            # a plain follow-up must not wipe the post-selection gate.
+            n = _selection_count(str(payload.get("lastUserInput", "")))
+            if n > int(pending):
+                state["await_search"] = n
+                write_state(path, state)
+            return {}
+        clear_state(path)
         return {}
+    state = read_state(path)
+    cur_user_step = last_user_input_step(payload.get("transcriptPath"))
+    disarmed_step = state.get("disarmed_user_step")
+    if cur_user_step is not None and disarmed_step == cur_user_step:
+        return {}
+    if state.get("disarmed_in_turn") and (cur_user_step is None or disarmed_step is None):
+        return {}
+    write_state(
+        path,
+        {
+            "armed": True,
+            "disarmed_in_turn": False,
+            "armed_user_step": cur_user_step,
+        },
+    )
+    return {}
 
 
-def write_state(path: str, data: dict) -> None:
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, path)
-    except Exception:
-        pass
+def _handle_post_tool_use(payload: dict, path: str) -> dict:
+    tool_name = (payload.get("toolCall") or {}).get("name", "")
+    if tool_name == "ask_question":
+        with _state_lock(path):
+            state = read_state(path)
+            if state.get("armed"):
+                user_step = state.get("armed_user_step")
+                if user_step is None:
+                    user_step = last_user_input_step(payload.get("transcriptPath"))
+                next_state: dict = {
+                    "armed": False,
+                    "disarmed_in_turn": True,
+                    "disarmed_user_step": user_step,
+                }
+                if not _is_noop_selection(payload):
+                    # Selection made: >=1 search_web required, one per selected
+                    # option when countable (DRW gate, mirrors reuse-drw-gate.ts).
+                    next_state["await_search"] = max(
+                        1, _selection_count(json.dumps(payload, ensure_ascii=False))
+                    )
+                write_state(path, next_state)
+    elif tool_name == "search_web":
+        with _state_lock(path):
+            state = read_state(path)
+            if state.get("await_search"):
+                remaining = int(state["await_search"]) - 1
+                if remaining > 0:
+                    state["await_search"] = remaining
+                else:
+                    state = {k: v for k, v in state.items() if k != "await_search"}
+                write_state(path, state)
+    return {}
 
 
-def clear_state(path: str) -> None:
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-    except Exception:
-        pass
+def _handle_pre_tool_use(payload: dict, path: str) -> dict:
+    state = read_state(path)
+    tool_call = payload.get("toolCall") or {}
+    tool_name = tool_call.get("name", "")
+    if not state.get("armed"):
+        if (
+            state.get("await_search")
+            and tool_name != "search_web"
+            and tool_name not in ALLOWED_TOOLS
+            and os.environ.get("AGY_SKIP_REUSE_DRW_GATE") != "1"
+        ):
+            remaining = int(state["await_search"])
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"reuse-drw-gate: a reuse selection was just made. {remaining} web "
+                    "search(es) still required — at least one per selected option "
+                    "(DRW = web-search first). For EACH selected option: search_web for "
+                    "an established/Lindy tool, check ~/Notes/tools-manifest.md plus topic "
+                    "files, ~/tools/, ~/.local/bin, and state the reuse/extend/build "
+                    "verdict per option. Re-issue this call only after the searches."
+                ),
+            }
+        return {"decision": "allow"}
+    if tool_name in ALLOWED_TOOLS:
+        return {"decision": "allow"}
+
+    if tool_name == "read_file":
+        arg_path = (tool_call.get("args") or {}).get("Path", "")
+        if arg_path and os.path.realpath(os.path.expanduser(str(arg_path))) == SKILL_PATH:
+            return {"decision": "allow"}
+
+    return {
+        "decision": "deny",
+        "reason": (
+            "reuse-freeze: context-reuse mode is active. Work strictly from warm "
+            "context and present options via ask_question (freeze lifts once "
+            "ask_question completes)."
+        ),
+    }
 
 
 def main():
@@ -66,64 +239,18 @@ def main():
 
     if event == "SessionStart":
         clear_state(path)
-        print(json.dumps({}))
-        return
-
-    if event == "Stop":
-        clear_state(path)
-        print(json.dumps({"decision": "allow"}))
-        return
-
-    if event == "PreInvocation":
-        state = read_state(path)
-        if state.get("disarmed_in_turn"):
-            print(json.dumps({}))
-            return
-        if is_reuse_prompt(payload.get("lastUserInput", "")):
-            write_state(path, {"armed": True, "disarmed_in_turn": False})
-        else:
-            clear_state(path)
-        print(json.dumps({}))
-        return
-
-    if event == "PostToolUse":
-        tool_name = (payload.get("toolCall") or {}).get("name", "")
-        if tool_name == "ask_question":
-            state = read_state(path)
-            if state.get("armed"):
-                write_state(path, {"armed": False, "disarmed_in_turn": True})
-        print(json.dumps({}))
-        return
-
-    if event == "PreToolUse":
-        state = read_state(path)
-        if not state.get("armed"):
-            print(json.dumps({"decision": "allow"}))
-            return
-
-        tool_call = payload.get("toolCall") or {}
-        tool_name = tool_call.get("name", "")
-        if tool_name in ALLOWED_TOOLS:
-            print(json.dumps({"decision": "allow"}))
-            return
-
-        if tool_name == "read_file":
-            arg_path = (tool_call.get("args") or {}).get("Path", "")
-            if arg_path and os.path.realpath(os.path.expanduser(str(arg_path))) == SKILL_PATH:
-                print(json.dumps({"decision": "allow"}))
-                return
-
-        print(json.dumps({
-            "decision": "deny",
-            "reason": (
-                "reuse-freeze: context-reuse mode is active. Work strictly from warm "
-                "context and present options via ask_question (freeze lifts once "
-                "ask_question completes)."
-            ),
-        }))
-        return
-
-    print(json.dumps({}))
+        out = {}
+    elif event == "Stop":
+        out = _handle_stop(payload, path)
+    elif event == "PreInvocation":
+        out = _handle_pre_invocation(payload, path)
+    elif event == "PostToolUse":
+        out = _handle_post_tool_use(payload, path)
+    elif event == "PreToolUse":
+        out = _handle_pre_tool_use(payload, path)
+    else:
+        out = {}
+    print(json.dumps(out))
 
 
 if __name__ == "__main__":
