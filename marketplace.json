@@ -1,0 +1,63 @@
+{
+  "name": "agy-extensions",
+  "owner": {
+    "name": "Ankit Gaur",
+    "url": "https://github.com/ankitg12"
+  },
+  "plugins": [
+    {
+      "name": "compaction-hooks",
+      "description": "Post-compaction recovery for Antigravity CLI: re-arms once-per-session hook latches, spills untruncated CHECKPOINT summaries to a WezTerm viewer pane, and provides statusline token telemetry.",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/compaction-hooks-0.1.0.zip",
+        "sha256": "b02a6af4c4e5758437eff8a46cadac277b82fcb487fd94c624ac202bed82fa42"
+      }
+    },
+    {
+      "name": "context-discipline",
+      "description": "Token-conscious guardrails for Antigravity CLI: read-size clamping, tool output clamping, lean-reads + mdq rule, and /reuse hard freeze.",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/context-discipline-0.1.0.zip",
+        "sha256": "f553bb97c89a690681493733be501e447d7cde15483bb68ee8184aae5bd96365"
+      }
+    },
+    {
+      "name": "io-viewer",
+      "description": "Live tool/file I/O preview stream and WezTerm viewer pane for Antigravity CLI sessions.",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/io-viewer-0.1.0.zip",
+        "sha256": "aaef6fc4d85586c7d271a25fb285a8c259d7b66270f99797176606a0611c9729"
+      }
+    },
+    {
+      "name": "session-reminder",
+      "description": "Config-driven periodic PostInvocation reminders for Antigravity CLI (defaults to a 10-minute Logseq journal checkpoint).",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/session-reminder-0.1.0.zip",
+        "sha256": "443b2bc2ef31ae6ad6e400ae44d652c6ddee37de892b3b949f754f24ec39becd"
+      }
+    },
+    {
+      "name": "ttsr-rules",
+      "description": "Time-Traveling Stream Rules (TTSR) enforcement for Antigravity CLI, sharing ~/.omp/agent/rules/*.md across OMP and agy, plus the /omfg rule-creation skill.",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/ttsr-rules-0.1.0.zip",
+        "sha256": "2c81ab7bcbcfe64cdf7f6c36261015d09c4a2098f590ec4963918a8dec3afb4f"
+      }
+    },
+    {
+      "name": "ux-ergonomics",
+      "description": "Interactive multi-select choice enforcement, quick continue shortcuts, magic keywords, and the /deep prompt refinement skill for Antigravity CLI.",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/ux-ergonomics-0.1.0.zip",
+        "sha256": "1fbcb22fce52ac3297b953981201f8fe7f224f178ee9cacbde05268cc3a9dabf"
+      }
+    }
+  ]
+}
