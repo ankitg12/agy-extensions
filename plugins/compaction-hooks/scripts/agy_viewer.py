@@ -13,6 +13,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 STATE_DIR = Path("/tmp/agy-viewer")
+RENDER_CACHE_DIR = STATE_DIR / "render-cache"
 IO_DIR = Path("/tmp/agy-io")
 TOOL_OUTPUT_DIR = Path("/tmp/agy-tool-outputs")
 WIDE_COLS_THRESHOLD = 150
@@ -1235,7 +1237,43 @@ def _build_ov_cmd(ov_bin: str) -> list[str]:
     ]
 
 
-def _drain_playlist_to_writer(list_path: Path, writer: Any, seen: int) -> int:
+def _render_cache_path(md_path: Path, index: int, cache_dir: Path) -> Path | None:
+    try:
+        st = md_path.stat()
+    except OSError:
+        return None
+    sig = f"{md_path}|{st.st_mtime_ns}|{st.st_size}|{index}|{_bat_theme()}"
+    digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20]
+    return cache_dir / f"{digest}.ansi"
+
+
+def _render_playlist_entry(
+    md_path: Path,
+    index: int,
+    cache_dir: Path = RENDER_CACHE_DIR,
+) -> str:
+    cpath = _render_cache_path(md_path, index, cache_dir)
+    if cpath is not None:
+        with contextlib.suppress(OSError):
+            if cpath.is_file():
+                return cpath.read_text(encoding="utf-8", errors="replace")
+    rendered = render_search_markdown(md_path, index=index)
+    if cpath is not None:
+        with contextlib.suppress(OSError):
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = cpath.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(rendered, encoding="utf-8")
+            os.replace(tmp, cpath)
+    return rendered
+
+
+def _drain_playlist_to_writer(
+    list_path: Path,
+    writer: Any,
+    seen: int,
+    *,
+    cache_dir: Path = RENDER_CACHE_DIR,
+) -> int:
     if not list_path.exists():
         return seen
     entries = [
@@ -1245,12 +1283,18 @@ def _drain_playlist_to_writer(list_path: Path, writer: Any, seen: int) -> int:
     ]
     if seen >= len(entries):
         return seen
-    while seen < len(entries):
-        md_path = Path(entries[seen])
-        seen += 1
-        writer.write(render_search_markdown(md_path, index=seen))
-        writer.flush()
-    return seen
+    batch = [(Path(entries[i]), i + 1) for i in range(seen, len(entries))]
+    if len(batch) == 1:
+        chunks = [_render_playlist_entry(batch[0][0], batch[0][1], cache_dir)]
+    else:
+        workers = min(8, len(batch))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            chunks = list(
+                pool.map(lambda item: _render_playlist_entry(item[0], item[1], cache_dir), batch)
+            )
+    writer.write("".join(chunks))
+    writer.flush()
+    return len(entries)
 
 
 def _origin_pane_alive(wez_bin: str | None, origin_pane: int | None) -> bool:
