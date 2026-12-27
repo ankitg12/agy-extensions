@@ -79,6 +79,7 @@ def load_config() -> dict:
         "read_fallback_lines": DEFAULT_READ_FALLBACK_LINES,
         "wezterm_popup_writes": True,
         "wezterm_popup_edits": False,
+        "wezterm_popup_reads": False,
         "skip_tools": [],
     }
     try:
@@ -99,6 +100,7 @@ def load_config() -> dict:
             "read_fallback_lines": int(clamp_cfg.get("default_lines", defaults["read_fallback_lines"])),
             "wezterm_popup_writes": bool(cfg.get("wezterm_popup_writes", defaults["wezterm_popup_writes"])),
             "wezterm_popup_edits": bool(cfg.get("wezterm_popup_edits", defaults["wezterm_popup_edits"])),
+            "wezterm_popup_reads": bool(cfg.get("wezterm_popup_reads", defaults["wezterm_popup_reads"])),
             "skip_tools": list(cfg.get("skip_tools", defaults["skip_tools"])),
         }
     except Exception:
@@ -562,11 +564,13 @@ def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
     if not rec or os.environ.get("AGY_NO_WEZTERM_POPUP") or not os.environ.get("WEZTERM_PANE"):
         return
     kind = str(rec.get("kind") or "").lower()
-    if kind == "write" and not cfg.get("wezterm_popup_writes", True):
-        return
-    if kind == "edit" and not cfg.get("wezterm_popup_edits", False):
-        return
-    if kind not in ("write", "edit"):
+    popup_flags = {
+        "write": ("wezterm_popup_writes", True),
+        "edit": ("wezterm_popup_edits", False),
+        "read": ("wezterm_popup_reads", False),
+    }
+    flag = popup_flags.get(kind)
+    if not flag or not cfg.get(flag[0], flag[1]):
         return
     try:
         hook_dir = str(Path(__file__).resolve().parent)
