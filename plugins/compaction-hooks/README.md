@@ -4,7 +4,7 @@ Post-compaction recovery and statusline telemetry for Google Antigravity CLI (`a
 
 ## Included
 
-- **`post-compact.py`** (`PostInvocation`): detects compaction token drops via `/tmp/agy-ctx-<conv>.json`, resets once-per-session hook latches (`ttsr-tool-gate`, `ask-gate`, `reuse-freeze`), writes the latest untruncated `CHECKPOINT` summary from `transcript_full.jsonl` to `/tmp/agy-tool-outputs/`, optionally displays it in a WezTerm viewer pane, and injects a concise `Compacted:` banner.
+- **`post-compact.py`** (`PostInvocation`): works standalone by detecting new `type == "CHECKPOINT"` `step_index` entries directly from `transcript.jsonl` (enriched by optional `/tmp/agy-ctx-<conv>.json` token telemetry when present), resets once-per-session hook latches (`ttsr-tool-gate`, `ask-gate`, `reuse-freeze`), writes the latest untruncated `CHECKPOINT` summary from `transcript_full.jsonl` to `/tmp/agy-tool-outputs/`, optionally displays it in a WezTerm viewer pane, and injects a concise `Compacted:` banner.
 - **`statusline.py`** (optional `statusLine` command): writes `/tmp/agy-ctx-<conv>.json` telemetry on every refresh and renders `🔒 REUSE-FREEZE` when armed. The `⚡ CTX` badge is hidden by default whenever `context.auto_compact_override` is set or `context.statusline_badge` is `false`.
 
 ## Recommended CLI `settings.json`

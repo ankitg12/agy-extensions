@@ -16,7 +16,7 @@ Personal plugins and lifecycle hooks for Google Antigravity CLI (`agy`).
 ## Install
 
 ```bash
-# From GitHub (once pushed)
+# From GitHub
 agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/context-discipline
 agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/compaction-hooks
 agy plugin install https://github.com/ankitg12/agy-extensions/tree/main/plugins/ttsr-rules
