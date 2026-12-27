@@ -77,6 +77,8 @@ def load_config() -> dict:
         "max_read_lines": DEFAULT_MAX_READ_LINES,
         "max_tool_lines": DEFAULT_MAX_TOOL_LINES,
         "read_fallback_lines": DEFAULT_READ_FALLBACK_LINES,
+        "wezterm_popup_writes": True,
+        "wezterm_popup_edits": False,
         "skip_tools": [],
     }
     try:
@@ -95,6 +97,8 @@ def load_config() -> dict:
             "max_read_lines": int(cfg.get("max_read_lines", clamp_cfg.get("max_targeted_lines", defaults["max_read_lines"]))),
             "max_tool_lines": int(cfg.get("max_tool_lines", defaults["max_tool_lines"])),
             "read_fallback_lines": int(clamp_cfg.get("default_lines", defaults["read_fallback_lines"])),
+            "wezterm_popup_writes": bool(cfg.get("wezterm_popup_writes", defaults["wezterm_popup_writes"])),
+            "wezterm_popup_edits": bool(cfg.get("wezterm_popup_edits", defaults["wezterm_popup_edits"])),
             "skip_tools": list(cfg.get("skip_tools", defaults["skip_tools"])),
         }
     except Exception:
@@ -393,10 +397,10 @@ def write_pane_conv_pointer(conv_id: str, cfg: dict) -> None:
         pass
 
 
-def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> None:
+def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> dict | None:
     jdir_str = cfg.get("jsonl_dir") or ""
     if not jdir_str:
-        return
+        return None
     jdir = Path(os.path.expanduser(jdir_str))
     try:
         jdir.mkdir(parents=True, exist_ok=True)
@@ -420,8 +424,9 @@ def append_jsonl(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str)
                 p.write_text("", encoding="utf-8")
             with p.open("a", encoding="utf-8") as f:
                 f.write(line)
+        return rec
     except OSError:
-        pass
+        return None
 
 
 def append_stream(entry: dict, cfg: dict, conv_id: str = "") -> None:
@@ -553,6 +558,27 @@ def _record_for_tool_call(
     return None
 
 
+def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
+    if not rec or os.environ.get("AGY_NO_WEZTERM_POPUP") or not os.environ.get("WEZTERM_PANE"):
+        return
+    kind = str(rec.get("kind") or "").lower()
+    if kind == "write" and not cfg.get("wezterm_popup_writes", True):
+        return
+    if kind == "edit" and not cfg.get("wezterm_popup_edits", False):
+        return
+    if kind not in ("write", "edit"):
+        return
+    try:
+        hook_dir = str(Path(__file__).resolve().parent)
+        if hook_dir not in sys.path:
+            sys.path.insert(0, hook_dir)
+        import agy_viewer
+
+        agy_viewer.notify_io_record(rec, conv_id)
+    except Exception:
+        pass
+
+
 def _handle_post_tool_use(payload: dict, conv_id: str, qpath: Path, cfg: dict) -> None:
     tool_call = payload.get("toolCall") or {}
     name = str(tool_call.get("name") or "")
@@ -569,7 +595,8 @@ def _handle_post_tool_use(payload: dict, conv_id: str, qpath: Path, cfg: dict) -
         return
     _sync_transcript_best_effort(conv_id, cfg)
     append_stream(record, cfg, conv_id)
-    append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
+    jsonl_rec = append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
+    _maybe_notify_viewer(jsonl_rec, conv_id, cfg)
     with contextlib.suppress(Exception), qpath.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
 

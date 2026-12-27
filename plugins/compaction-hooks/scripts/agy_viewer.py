@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import json
 import os
@@ -20,11 +21,13 @@ import shutil
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 STATE_DIR = Path("/tmp/agy-viewer")
@@ -234,10 +237,39 @@ def _find_cli(name: str) -> str | None:
     found = shutil.which(name)
     if found:
         return found
-    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin")):
-        candidate = Path(prefix) / name
+    home = Path.home()
+    for prefix in (
+        home / ".local/share/mise/shims",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        home / ".local/bin",
+        home / ".cargo/bin",
+    ):
+        candidate = prefix / name
         if candidate.is_file():
             return str(candidate)
+    return None
+
+
+def _run_formatter(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: float = 2.0,
+) -> str | None:
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.rstrip("\n")
     return None
 
 
@@ -253,27 +285,31 @@ def _render_edit_with_delta(src_path: Path, body: str) -> str | None:
             diff_lines.append(bline[0] + bline[2:])
         else:
             diff_lines.append(" " + bline)
+    return _run_formatter(
+        [
+            delta_bin,
+            "--paging=never",
+            "--light",
+            "--keep-plus-minus-markers",
+            "--file-style=omit",
+            "--hunk-header-style=omit",
+        ],
+        input_text="\n".join(diff_lines) + "\n",
+    )
+
+
+MAX_DISK_RENDER_BYTES = 512 * 1024
+
+
+def _should_render_full_write_from_disk(src_path: Path, rec: dict) -> bool:
+    if str(rec.get("kind") or "").lower() != "write":
+        return False
+    if str(rec.get("summary") or "").upper().startswith("APPEND"):
+        return False
     try:
-        proc = subprocess.run(
-            [
-                delta_bin,
-                "--paging=never",
-                "--light",
-                "--keep-plus-minus-markers",
-                "--file-style=omit",
-                "--hunk-header-style=omit",
-            ],
-            input="\n".join(diff_lines) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.rstrip("\n")
-    except Exception:
-        return None
-    return None
+        return src_path.is_file() and 0 < src_path.stat().st_size <= MAX_DISK_RENDER_BYTES
+    except OSError:
+        return False
 
 
 def _render_code_with_bat(src_path: Path, rec: dict) -> str | None:
@@ -282,38 +318,33 @@ def _render_code_with_bat(src_path: Path, rec: dict) -> str | None:
         return None
     start = rec.get("start") if isinstance(rec.get("start"), int) else None
     end = rec.get("end") if isinstance(rec.get("end"), int) else None
-    base_cmd = [bat_bin, "--paging=never", "--color=always", "--style=numbers", "--theme=Solarized (light)"]
-    try:
-        if rec.get("kind") == "read" and src_path.is_file() and start and end and end >= start:
-            proc = subprocess.run(
-                [*base_cmd, "--line-range", f"{start}:{end}", str(src_path)],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout.rstrip("\n")
-        body = str(rec.get("body") or "")
-        if not body.strip():
-            return None
-        code_lines = [
-            bline.split(" | ", 1)[1] if " | " in bline and bline.split(" | ", 1)[0].strip().isdigit() else bline
-            for bline in body.splitlines()
-        ]
-        proc = subprocess.run(
-            [*base_cmd, "--file-name", src_path.name],
-            input="\n".join(code_lines) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.rstrip("\n")
-    except Exception:
+    base_cmd = [
+        bat_bin,
+        "--paging=never",
+        "--color=always",
+        "--decorations=always",
+        "--style=numbers",
+        "--theme=Solarized (light)",
+    ]
+    if rec.get("kind") == "read" and src_path.is_file() and start and end and end >= start:
+        out = _run_formatter([*base_cmd, "--line-range", f"{start}:{end}", str(src_path)])
+        if out is not None:
+            return out
+    if _should_render_full_write_from_disk(src_path, rec):
+        out = _run_formatter([*base_cmd, str(src_path)], timeout=3.0)
+        if out is not None:
+            return out
+    body = str(rec.get("body") or "")
+    if not body.strip():
         return None
-    return None
+    code_lines = [
+        bline.split(" | ", 1)[1] if " | " in bline and bline.split(" | ", 1)[0].strip().isdigit() else bline
+        for bline in body.splitlines()
+    ]
+    return _run_formatter(
+        [*base_cmd, "--file-name", src_path.name],
+        input_text="\n".join(code_lines) + "\n",
+    )
 
 
 def _render_cmd_body(body: str) -> list[str]:
@@ -352,41 +383,109 @@ def _render_cmd_body(body: str) -> list[str]:
     return out
 
 
+def _render_plain_edit_body(body: str) -> list[str]:
+    out: list[str] = []
+    for bline in body.splitlines():
+        if bline.startswith("- "):
+            out.append(f"{RED}{bline}{RESET}")
+        elif bline.startswith("+ "):
+            out.append(f"{GREEN}{bline}{RESET}")
+        elif bline.startswith("@@ "):
+            out.append(f"{DIM}{bline}{RESET}")
+        else:
+            out.append(bline)
+    return out
+
+
+def _render_plain_code_body(src_path: Path, rec: dict, body: str) -> list[str]:
+    if _should_render_full_write_from_disk(src_path, rec):
+        with contextlib.suppress(OSError):
+            disk_lines = src_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return [f"{DIM}{i:>4}│{RESET} {code}" for i, code in enumerate(disk_lines, 1)]
+    out: list[str] = []
+    for bline in body.splitlines():
+        if " | " in bline and bline.split(" | ", 1)[0].strip().isdigit():
+            num, code = bline.split(" | ", 1)
+            out.append(f"{DIM}{num}│{RESET} {code}")
+        else:
+            out.append(bline)
+    return out
+
+
 def _render_io_record_body(kind: str, src_path: Path, rec: dict) -> list[str]:
     body = str(rec.get("body") or "")
     if kind == "edit":
         rendered = _render_edit_with_delta(src_path, body)
-        if rendered is not None:
-            return rendered.splitlines()
-        out: list[str] = []
-        for bline in body.splitlines():
-            if bline.startswith("- "):
-                out.append(f"{RED}{bline}{RESET}")
-            elif bline.startswith("+ "):
-                out.append(f"{GREEN}{bline}{RESET}")
-            elif bline.startswith("@@ "):
-                out.append(f"{DIM}{bline}{RESET}")
-            else:
-                out.append(bline)
-        return out
-
+        return rendered.splitlines() if rendered is not None else _render_plain_edit_body(body)
     if kind == "cmd":
         return _render_cmd_body(body)
-
     if kind in ("read", "write"):
         rendered = _render_code_with_bat(src_path, rec)
-        if rendered is not None:
-            return rendered.splitlines()
-        out = []
-        for bline in body.splitlines():
-            if " | " in bline and bline.split(" | ", 1)[0].strip().isdigit():
-                num, code = bline.split(" | ", 1)
-                out.append(f"{DIM}{num}│{RESET} {code}")
-            else:
-                out.append(bline)
-        return out
-
+        return rendered.splitlines() if rendered is not None else _render_plain_code_body(src_path, rec, body)
     return body.splitlines()
+
+
+_IO_KIND_STYLE = {"read": CYAN, "edit": YELLOW, "write": GREEN, "cmd": MAGENTA}
+
+
+def _format_io_header(
+    data: dict,
+    io_path: Path,
+    src_path: Path,
+    src_str: str,
+    line_num: int | None,
+    records: list,
+    index: int,
+) -> list[str]:
+    ts = time.strftime("%H:%M:%S")
+    has_src_file = bool(src_str)
+    open_label = "Open in VS Code" if has_src_file else "Open raw JSON"
+    open_link = osc8(file_uri(src_path, line_num), open_label, style=f"{GREEN}{UNDERLINE}")
+    short_path = src_str.replace(str(Path.home()), "~", 1) if src_str else io_path.name
+    compact_name = src_path.name if has_src_file else str(data.get("title") or io_path.name)
+    if has_src_file and len(records) == 1 and records[0].get("summary"):
+        compact_title = f"{compact_name} ({records[0]['summary']})"
+    else:
+        compact_title = compact_name
+    header_line = (
+        osc8(file_uri(src_path, line_num), compact_title, style=f"{BOLD}{CYAN}{UNDERLINE}")
+        if has_src_file
+        else f"{BOLD}{CYAN}{compact_title}{RESET}"
+    )
+    path_link = (
+        f"  {osc8(file_uri(src_path, line_num), short_path, style=f'{DIM}{UNDERLINE}')}"
+        if has_src_file
+        else ""
+    )
+    return [
+        f"{DIM}━━━{RESET} {BOLD}{CYAN}IO Preview #{index}{RESET} {header_line} {DIM}({ts}){RESET}",
+        f"{open_link}{path_link}  {DIM}Space/^ files · Alt+u list · / find · w wrap · q close{RESET}",
+    ]
+
+
+def _render_io_record_entry(
+    rec: dict,
+    src_path: Path,
+    has_src_file: bool,
+    line_num: int | None,
+) -> list[str]:
+    kind = str(rec.get("kind") or "tool").lower()
+    tool_name = str(rec.get("tool") or kind)
+    color = _IO_KIND_STYLE.get(kind, BLUE)
+    summary = str(rec.get("summary") or "")
+    rec_ts = str(rec.get("ts") or "")
+    rec_time = rec_ts[11:19] if len(rec_ts) >= 19 else rec_ts
+    rec_start = rec.get("start") if isinstance(rec.get("start"), int) else None
+    badge_text = f"[{kind.upper()}]" if kind in ("read", "edit", "write", "cmd") else f"[{tool_name}]"
+    badge = (
+        osc8(file_uri(src_path, rec_start or line_num), badge_text, style=f"{BOLD}{color}")
+        if has_src_file
+        else f"{BOLD}{color}{badge_text}{RESET}"
+    )
+    return [
+        f"{DIM}{rec_time}{RESET} {badge} {DIM}({summary}){RESET}",
+        *_render_io_record_body(kind, src_path, rec),
+    ]
 
 
 def _render_io_payload(io_path: Path, index: int = 1) -> str:
@@ -399,42 +498,36 @@ def _render_io_payload(io_path: Path, index: int = 1) -> str:
     src_path = Path(src_str) if src_str else io_path
     line_num = data.get("line") if isinstance(data.get("line"), int) else None
     records = data.get("records") or []
-    ts = time.strftime("%H:%M:%S")
-    has_src_file = bool(src_str)
-    open_label = "Open in VS Code" if has_src_file else "Open raw JSON"
-    open_link = osc8(file_uri(src_path, line_num), open_label, style=f"{GREEN}{UNDERLINE}")
-    header_label = str(data.get("title") or (src_str.replace(str(Path.home()), "~", 1) if src_str else io_path.name))
-    header_line = (
-        osc8(file_uri(src_path, line_num), header_label, style=f"{BOLD}{CYAN}{UNDERLINE}")
-        if has_src_file
-        else f"{BOLD}{CYAN}{header_label}{RESET}"
-    )
-
-    out: list[str] = [
-        f"\n{DIM}{'━' * 68}{RESET}",
-        f"{BOLD}{CYAN}IO Preview #{index}{RESET} {DIM}{ts}{RESET}  {open_link}",
-        header_line,
-    ]
-    kind_style = {"read": CYAN, "edit": YELLOW, "write": GREEN, "cmd": MAGENTA}
+    out = _format_io_header(data, io_path, src_path, src_str, line_num, records, index)
     for rec in records:
-        kind = str(rec.get("kind") or "tool").lower()
-        tool_name = str(rec.get("tool") or kind)
-        color = kind_style.get(kind, BLUE)
-        summary = str(rec.get("summary") or "")
-        rec_ts = str(rec.get("ts") or "")
-        rec_time = rec_ts[11:19] if len(rec_ts) >= 19 else rec_ts
-        rec_start = rec.get("start") if isinstance(rec.get("start"), int) else None
-        badge_text = f"[{kind.upper()}]" if kind in ("read", "edit", "write", "cmd") else f"[{tool_name}]"
-        badge = (
-            osc8(file_uri(src_path, rec_start or line_num), badge_text, style=f"{BOLD}{color}")
-            if has_src_file
-            else f"{BOLD}{color}{badge_text}{RESET}"
-        )
-        out.append(f"\n{DIM}{rec_time}{RESET} {badge} {DIM}({summary}){RESET}")
-        out.extend(_render_io_record_body(kind, src_path, rec))
-
-    out.append(f"\n{DIM}q/Esc close · z zoom overlay · o open in VS Code · scroll with mouse/wheel{RESET}")
+        out.extend(_render_io_record_entry(rec, src_path, bool(src_str), line_num))
+    out.append("")
     return "\n".join(out) + "\n"
+
+
+def _parse_search_doc(
+    md_path: Path,
+    lines: list[str],
+    *,
+    resolve_redirects: bool,
+) -> tuple[bool, str, list[str], dict[str, tuple[str, str]]]:
+    is_compaction = _is_compaction_doc(md_path, lines)
+    query = ""
+    if is_compaction:
+        if lines and lines[0].strip().startswith("# "):
+            heading = lines[0].strip()[2:].strip()
+            if heading.lower() != "compaction summary":
+                query = heading
+            lines = lines[1:]
+        return True, query, lines, {}
+    if lines:
+        qm = QUERY_RE.match(lines[0].strip())
+        if qm:
+            query = qm.group(1)
+            lines = lines[1:]
+    body_lines, raw_sources = _parse_sources(lines)
+    sources = resolve_sources(raw_sources, resolve_redirects=resolve_redirects)
+    return False, query, body_lines, sources
 
 
 def render_search_markdown(
@@ -450,26 +543,9 @@ def render_search_markdown(
     except OSError as exc:
         return f"{YELLOW}[WebSearch #{index}] Could not read {md_path}: {exc}{RESET}\n"
 
-    lines = raw.splitlines()
-    is_compaction = _is_compaction_doc(md_path, lines)
-    query = ""
-    if is_compaction:
-        if lines and lines[0].strip().startswith("# "):
-            heading = lines[0].strip()[2:].strip()
-            if heading.lower() != "compaction summary":
-                query = heading
-            lines = lines[1:]
-        body_lines = lines
-        sources: dict[str, tuple[str, str]] = {}
-    else:
-        if lines:
-            qm = QUERY_RE.match(lines[0].strip())
-            if qm:
-                query = qm.group(1)
-                lines = lines[1:]
-        body_lines, raw_sources = _parse_sources(lines)
-        sources = resolve_sources(raw_sources, resolve_redirects=resolve_redirects)
-
+    is_compaction, query, body_lines, sources = _parse_search_doc(
+        md_path, raw.splitlines(), resolve_redirects=resolve_redirects
+    )
     ts = time.strftime("%H:%M:%S")
     open_link = osc8(file_uri(md_path), "Open .md", style=f"{GREEN}{UNDERLINE}")
     badge = (
@@ -478,9 +554,10 @@ def render_search_markdown(
         else f"{BOLD}{MAGENTA}WebSearch #{index}{RESET}"
     )
 
+    title_tail = f" {BOLD}{query[:40]}{RESET}" if query else ""
     out: list[str] = [
-        f"\n{DIM}{'━' * 68}{RESET}",
-        f"{badge} {DIM}{ts}{RESET}  {open_link}",
+        f"{DIM}━━━{RESET} {badge}{title_tail} {DIM}({ts}){RESET}",
+        f"{open_link}  {DIM}Space/^ files · Alt+u list · / find · w wrap · q close{RESET}",
     ]
     if query:
         out.append(f"{BOLD}{query}{RESET}")
@@ -493,7 +570,7 @@ def render_search_markdown(
             label, url = sources[num]
             out.append(f"  {DIM}[{num}]{RESET} {osc8(url, label)}")
 
-    out.append(f"\n{DIM}q/Esc close · z zoom overlay · o open .md in editor · scroll with mouse/wheel{RESET}")
+    out.append("")
     return "\n".join(out) + "\n"
 
 
@@ -523,7 +600,32 @@ def _wezterm_list(wez_bin: str) -> list[dict] | None:
 
 
 DEFAULT_VIEWER_TARGET = "window"
-VALID_VIEWER_TARGETS = {"window", "tab", "pane"}
+VALID_VIEWER_TARGETS = {"window", "tab", "pane", "auto"}
+
+
+def _display_count() -> int | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        count = ctypes.c_uint32(0)
+        if cg.CGGetActiveDisplayList(0, None, ctypes.byref(count)) == 0 and count.value > 0:
+            return int(count.value)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_viewer_target(target: str | None = None) -> str:
+    raw = (
+        target.strip().lower()
+        if isinstance(target, str) and target.strip().lower() in VALID_VIEWER_TARGETS
+        else _viewer_target()
+    )
+    if raw == "auto":
+        displays = _display_count()
+        return "window" if displays is not None and displays >= 2 else "pane"
+    return raw
 
 
 def _viewer_target() -> str:
@@ -550,7 +652,9 @@ def _viewer_target() -> str:
 def choose_split_args(cols: int | None) -> list[str]:
     if cols is not None and cols >= WIDE_COLS_THRESHOLD:
         return ["--right", "--percent", "42"]
-    return ["--bottom", "--percent", "38"]
+    if cols is not None and cols >= 100:
+        return ["--right", "--percent", "48"]
+    return ["--bottom", "--percent", "40"]
 
 
 def _build_viewer_cmd(
@@ -600,6 +704,52 @@ def _build_viewer_cmd(
     ]
 
 
+def _read_live_pane_id(state_path: Path, live_ids: set[int]) -> int | None:
+    if not state_path.exists():
+        return None
+    try:
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        pane_id = int(saved.get("pane_id", -1))
+        return pane_id if pane_id in live_ids else None
+    except Exception:
+        return None
+
+
+def _origin_pane_cols(panes: list[dict], origin_id: int) -> int | None:
+    for p in panes:
+        if p.get("pane_id") == origin_id:
+            size = p.get("size") or {}
+            if isinstance(size.get("cols"), int):
+                return size["cols"]
+            break
+    return None
+
+
+def _close_stale_origin_viewer(wez_bin: str, origin_viewer_path: Path, live_ids: set[int], origin_id: int) -> None:
+    old_id = _read_live_pane_id(origin_viewer_path, live_ids)
+    if old_id is None or old_id == origin_id:
+        return
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            [wez_bin, "cli", "kill-pane", "--pane-id", str(old_id)],
+            capture_output=True,
+            timeout=1.5,
+            check=False,
+        )
+
+
+def _resolve_origin_pane(origin_pane: str | None) -> int | None:
+    if os.environ.get("AGY_NO_WEZTERM_POPUP"):
+        return None
+    pane_str = origin_pane if origin_pane is not None else os.environ.get("WEZTERM_PANE")
+    if not pane_str:
+        return None
+    try:
+        return int(pane_str)
+    except ValueError:
+        return None
+
+
 def notify_search_result(
     md_path: Path,
     conv_id: str,
@@ -607,14 +757,8 @@ def notify_search_result(
     state_dir: Path = STATE_DIR,
     target: str | None = None,
 ) -> int | None:
-    if os.environ.get("AGY_NO_WEZTERM_POPUP"):
-        return None
-    pane_str = origin_pane if origin_pane is not None else os.environ.get("WEZTERM_PANE")
-    if not pane_str:
-        return None
-    try:
-        origin_id = int(pane_str)
-    except ValueError:
+    origin_id = _resolve_origin_pane(origin_pane)
+    if origin_id is None:
         return None
 
     wez_bin = _wezterm_bin()
@@ -641,34 +785,19 @@ def notify_search_result(
             if origin_id not in live_ids:
                 return None
 
-            if pane_state_path.exists():
-                try:
-                    saved = json.loads(pane_state_path.read_text(encoding="utf-8"))
-                    existing_id = int(saved.get("pane_id", -1))
-                    if existing_id in live_ids:
-                        return existing_id
-                except Exception:
-                    pass
+            existing_id = _read_live_pane_id(pane_state_path, live_ids)
+            if existing_id is not None:
+                return existing_id
 
-            origin_cols = None
-            for p in panes:
-                if p.get("pane_id") == origin_id:
-                    size = p.get("size") or {}
-                    if isinstance(size.get("cols"), int):
-                        origin_cols = size["cols"]
-                    break
-
-            resolved_target = (
-                target.strip().lower()
-                if isinstance(target, str) and target.strip().lower() in VALID_VIEWER_TARGETS
-                else _viewer_target()
-            )
-            script_path = str(Path(__file__).resolve())
+            resolved_target = _resolve_viewer_target(target)
+            origin_viewer_path = state_dir / f"origin-{origin_id}.pane"
+            if resolved_target == "pane":
+                _close_stale_origin_viewer(wez_bin, origin_viewer_path, live_ids, origin_id)
             cmd = _build_viewer_cmd(
                 wez_bin=wez_bin,
                 origin_id=origin_id,
-                origin_cols=origin_cols,
-                script_path=script_path,
+                origin_cols=_origin_pane_cols(panes, origin_id),
+                script_path=str(Path(__file__).resolve()),
                 list_path=list_path,
                 target=resolved_target,
             )
@@ -684,6 +813,11 @@ def notify_search_result(
                 json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id}),
                 encoding="utf-8",
             )
+            if resolved_target == "pane":
+                origin_viewer_path.write_text(
+                    json.dumps({"pane_id": new_pane_id, "conv_key": key}),
+                    encoding="utf-8",
+                )
             # Keep keyboard focus in the originating agy pane.
             subprocess.run(
                 [wez_bin, "cli", "activate-pane", "--pane-id", str(origin_id)],
@@ -694,6 +828,42 @@ def notify_search_result(
             return new_pane_id
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def notify_io_record(
+    rec: dict,
+    conv_id: str,
+    *,
+    origin_pane: str | None = None,
+    out_dir: Path = TOOL_OUTPUT_DIR,
+    state_dir: Path = STATE_DIR,
+    target: str | None = None,
+) -> int | None:
+    origin_id = _resolve_origin_pane(origin_pane)
+    if origin_id is None:
+        return None
+    rec_path = _record_realpath(rec)
+    open_line = rec.get("start") if isinstance(rec.get("start"), int) and rec["start"] > 0 else None
+    summary = str(rec.get("summary") or "")
+    short_name = (
+        rec_path.replace(str(Path.home()), "~", 1)
+        if rec_path
+        else str(rec.get("target") or "IO")
+    )
+    title = f"{short_name} ({summary})" if summary else short_name
+    payload: dict[str, object] = {
+        "path": rec_path,
+        "line": open_line,
+        "title": title,
+        "records": [rec],
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kind = str(rec.get("kind") or "io").lower()
+    out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-{kind}-{int(time.time() * 1000)}.io.json"
+    out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return notify_search_result(
+        out_path, conv_id, origin_pane=str(origin_id), state_dir=state_dir, target=target
+    )
 
 
 def _open_in_editor(md_path: Path) -> None:
@@ -814,8 +984,10 @@ _TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     "readfile": ("read_file",),
     "edit": ("edit_file",),
     "editfile": ("edit_file",),
+    "update": ("edit_file",),
     "write": ("write_file",),
     "writefile": ("write_file",),
+    "create": ("write_file",),
     "websearch": ("search_web",),
     "searchweb": ("search_web",),
 }
@@ -963,57 +1135,164 @@ def _handle_playlist_key(ch: bytes, latest_md: Path | None, wez_bin: str | None)
     return False
 
 
-def watch_playlist(list_path: Path, origin_pane: int | None) -> int:
-    # Set WezTerm pane title.
-    sys.stdout.write("\033]2;WebSearch\007")
-    sys.stdout.flush()
+OV_SECTION_DELIMITER = "^━━━"
 
+
+def _build_ov_cmd(ov_bin: str) -> list[str]:
+    return [
+        ov_bin,
+        "--follow-section",
+        "--section-delimiter",
+        OV_SECTION_DELIMITER,
+        "--section-header",
+        "--wrap=char",
+    ]
+
+
+def _drain_playlist_to_writer(list_path: Path, writer: Any, seen: int) -> int:
+    if not list_path.exists():
+        return seen
+    entries = [
+        line.strip()
+        for line in list_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+    if seen >= len(entries):
+        return seen
+    while seen < len(entries):
+        md_path = Path(entries[seen])
+        seen += 1
+        writer.write(render_search_markdown(md_path, index=seen))
+        writer.flush()
+    return seen
+
+
+def _origin_pane_alive(wez_bin: str | None, origin_pane: int | None) -> bool:
+    if origin_pane is None or not wez_bin:
+        return True
+    panes = _wezterm_list(wez_bin)
+    if panes is None:
+        return True
+    live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
+    return origin_pane in live_ids
+
+
+def _feed_ov_loop(
+    proc: subprocess.Popen[str],
+    list_path: Path,
+    origin_pane: int | None,
+    wez_bin: str | None,
+    stop_event: threading.Event,
+    seen: int,
+) -> None:
+    assert proc.stdin is not None
+    ticks = 0
+    while not stop_event.is_set() and proc.poll() is None:
+        try:
+            seen = _drain_playlist_to_writer(list_path, proc.stdin, seen)
+        except BrokenPipeError:
+            return
+        except Exception:
+            pass
+        ticks += 1
+        if ticks % 20 == 0 and not _origin_pane_alive(wez_bin, origin_pane):
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            return
+        stop_event.wait(0.15)
+
+
+def _watch_playlist_with_ov(ov_bin: str, list_path: Path, origin_pane: int | None) -> int:
+    wez_bin = _wezterm_bin()
+    stop_event = threading.Event()
+    proc = subprocess.Popen(
+        _build_ov_cmd(ov_bin),
+        stdin=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdin is not None
+    seen = _drain_playlist_to_writer(list_path, proc.stdin, 0)
+    feeder = threading.Thread(
+        target=_feed_ov_loop,
+        args=(proc, list_path, origin_pane, wez_bin, stop_event, seen),
+        daemon=True,
+    )
+    feeder.start()
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        return 0
+    finally:
+        stop_event.set()
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        feeder.join(timeout=1.0)
+
+
+def _drain_playlist_fallback(
+    list_path: Path,
+    seen: int,
+    latest_md: Path | None,
+) -> tuple[int, Path | None]:
+    if not list_path.exists():
+        return seen, latest_md
+    entries = [
+        line.strip()
+        for line in list_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+    while seen < len(entries):
+        md_path = Path(entries[seen])
+        seen += 1
+        latest_md = md_path
+        sys.stdout.write(f"\033]2;{_playlist_title(md_path)}\007")
+        sys.stdout.write(render_search_markdown(md_path, index=seen))
+        sys.stdout.flush()
+    return seen, latest_md
+
+
+def _watch_playlist_fallback(list_path: Path, origin_pane: int | None) -> int:
     wez_bin = _wezterm_bin()
     seen = 0
     latest_md: Path | None = None
     ticks = 0
-
     stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     old_tty = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
     try:
         if stdin_fd is not None:
             tty.setcbreak(stdin_fd)
-
         while True:
-            if list_path.exists():
-                entries = [
-                    line.strip()
-                    for line in list_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if line.strip()
-                ]
-                while seen < len(entries):
-                    md_path = Path(entries[seen])
-                    seen += 1
-                    latest_md = md_path
-                    sys.stdout.write(f"\033]2;{_playlist_title(md_path)}\007")
-                    sys.stdout.write(render_search_markdown(md_path, index=seen))
-                    sys.stdout.flush()
-
+            seen, latest_md = _drain_playlist_fallback(list_path, seen, latest_md)
             if stdin_fd is not None:
                 ready, _, _ = select.select([stdin_fd], [], [], 0.2)
                 if ready and _handle_playlist_key(os.read(stdin_fd, 8), latest_md, wez_bin):
                     return 0
             else:
                 time.sleep(0.2)
-
             ticks += 1
-            if origin_pane is not None and wez_bin and ticks % 15 == 0:
-                panes = _wezterm_list(wez_bin)
-                if panes is not None:
-                    live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
-                    if origin_pane not in live_ids:
-                        return 0
+            if ticks % 15 == 0 and not _origin_pane_alive(wez_bin, origin_pane):
+                return 0
     except KeyboardInterrupt:
         return 0
     finally:
         if stdin_fd is not None and old_tty is not None:
             with contextlib.suppress(Exception):
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+
+
+def watch_playlist(list_path: Path, origin_pane: int | None) -> int:
+    # Set WezTerm pane title.
+    sys.stdout.write("\033]2;agy viewer\007")
+    sys.stdout.flush()
+
+    ov_bin = _find_cli("ov") if sys.stdin.isatty() and not os.environ.get("AGY_VIEWER_NO_OV") else None
+    if ov_bin:
+        return _watch_playlist_with_ov(ov_bin, list_path, origin_pane)
+    return _watch_playlist_fallback(list_path, origin_pane)
 
 
 def main() -> int:
