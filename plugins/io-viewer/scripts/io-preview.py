@@ -80,6 +80,7 @@ def load_config() -> dict:
         "wezterm_popup_writes": True,
         "wezterm_popup_edits": False,
         "wezterm_popup_reads": False,
+        "wezterm_popup_cmds": False,
         "skip_tools": [],
     }
     try:
@@ -101,6 +102,7 @@ def load_config() -> dict:
             "wezterm_popup_writes": bool(cfg.get("wezterm_popup_writes", defaults["wezterm_popup_writes"])),
             "wezterm_popup_edits": bool(cfg.get("wezterm_popup_edits", defaults["wezterm_popup_edits"])),
             "wezterm_popup_reads": bool(cfg.get("wezterm_popup_reads", defaults["wezterm_popup_reads"])),
+            "wezterm_popup_cmds": bool(cfg.get("wezterm_popup_cmds", defaults["wezterm_popup_cmds"])),
             "skip_tools": list(cfg.get("skip_tools", defaults["skip_tools"])),
         }
     except Exception:
@@ -568,6 +570,7 @@ def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
         "write": ("wezterm_popup_writes", True),
         "edit": ("wezterm_popup_edits", False),
         "read": ("wezterm_popup_reads", False),
+        "cmd": ("wezterm_popup_cmds", False),
     }
     flag = popup_flags.get(kind)
     if not flag or not cfg.get(flag[0], flag[1]):

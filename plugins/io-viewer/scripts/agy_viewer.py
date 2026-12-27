@@ -289,7 +289,7 @@ def _bat_theme() -> str:
     raw = os.environ.get("AGY_VIEWER_THEME", "").strip()
     if raw and raw.lower() not in ("light", "dark"):
         return raw
-    return "gruvbox-dark" if _viewer_theme_is_dark() else "gruvbox-light"
+    return "TwoDark" if _viewer_theme_is_dark() else "GitHub"
 
 
 def _render_edit_with_delta(src_path: Path, body: str) -> str | None:
