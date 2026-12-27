@@ -273,6 +273,17 @@ def _run_formatter(
     return None
 
 
+def _viewer_theme_is_dark() -> bool:
+    return os.environ.get("AGY_VIEWER_THEME", "light").strip().lower() == "dark"
+
+
+def _bat_theme() -> str:
+    raw = os.environ.get("AGY_VIEWER_THEME", "").strip()
+    if raw and raw.lower() not in ("light", "dark"):
+        return raw
+    return "gruvbox-dark" if _viewer_theme_is_dark() else "gruvbox-light"
+
+
 def _render_edit_with_delta(src_path: Path, body: str) -> str | None:
     delta_bin = _find_cli("delta")
     if not delta_bin or not body.strip():
@@ -285,11 +296,13 @@ def _render_edit_with_delta(src_path: Path, body: str) -> str | None:
             diff_lines.append(bline[0] + bline[2:])
         else:
             diff_lines.append(" " + bline)
+    mode_flag = "--dark" if _viewer_theme_is_dark() else "--light"
     return _run_formatter(
         [
             delta_bin,
             "--paging=never",
-            "--light",
+            mode_flag,
+            f"--syntax-theme={_bat_theme()}",
             "--keep-plus-minus-markers",
             "--file-style=omit",
             "--hunk-header-style=omit",
@@ -324,7 +337,7 @@ def _render_code_with_bat(src_path: Path, rec: dict) -> str | None:
         "--color=always",
         "--decorations=always",
         "--style=numbers",
-        "--theme=Solarized (light)",
+        f"--theme={_bat_theme()}",
     ]
     if rec.get("kind") == "read" and src_path.is_file() and start and end and end >= start:
         out = _run_formatter([*base_cmd, "--line-range", f"{start}:{end}", str(src_path)])
@@ -353,25 +366,18 @@ def _render_cmd_body(body: str) -> list[str]:
     cmd_idx = next((i for i, ln in enumerate(lines) if ln.startswith("$ ")), None)
     if cmd_idx is not None and bat_bin:
         cmd_text = lines[cmd_idx][2:]
-        try:
-            proc = subprocess.run(
-                [bat_bin, "--paging=never", "--color=always", "--style=plain", "--theme=Solarized (light)", "-l", "bash"],
-                input=cmd_text + "\n",
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                rendered_cmd = f"{BOLD}{MAGENTA}${RESET} {proc.stdout.rstrip()}"
-                out = [f"{DIM}{ln}{RESET}" for ln in lines[:cmd_idx]]
-                out.append(rendered_cmd)
-                if len(lines) > cmd_idx + 1:
-                    out.append(f"{DIM}{'─' * 56}{RESET}")
-                    out.extend(lines[cmd_idx + 1 :])
-                return out
-        except Exception:
-            pass
+        rendered = _run_formatter(
+            [bat_bin, "--paging=never", "--color=always", "--style=plain", f"--theme={_bat_theme()}", "-l", "bash"],
+            input_text=cmd_text + "\n",
+        )
+        if rendered is not None:
+            rendered_cmd = f"{BOLD}{MAGENTA}${RESET} {rendered}"
+            out = [f"{DIM}{ln}{RESET}" for ln in lines[:cmd_idx]]
+            out.append(rendered_cmd)
+            if len(lines) > cmd_idx + 1:
+                out.append(f"{DIM}{'─' * 56}{RESET}")
+                out.extend(lines[cmd_idx + 1 :])
+            return out
     out = []
     for ln in lines:
         if ln.startswith("$ "):
