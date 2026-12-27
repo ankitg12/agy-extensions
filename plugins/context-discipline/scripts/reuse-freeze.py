@@ -196,7 +196,7 @@ def _handle_post_tool_use(payload: dict, path: str) -> dict:
             return next_state
 
         update_state(path, _on_ask)
-    elif tool_name == "search_web":
+    elif tool_name in ("search_web", "google_search"):
 
         def _on_search(state: dict) -> dict | None:
             if not state.get("await_search"):
@@ -217,7 +217,7 @@ def _handle_pre_tool_use(payload: dict, path: str) -> dict:
     if not state.get("armed"):
         if (
             state.get("await_search")
-            and tool_name != "search_web"
+            and tool_name not in ("search_web", "google_search")
             and tool_name not in ALLOWED_TOOLS
             and os.environ.get("AGY_SKIP_REUSE_DRW_GATE") != "1"
         ):
@@ -237,8 +237,9 @@ def _handle_pre_tool_use(payload: dict, path: str) -> dict:
     if tool_name in ALLOWED_TOOLS:
         return {"decision": "allow"}
 
-    if tool_name == "read_file":
-        arg_path = (tool_call.get("args") or {}).get("Path", "")
+    if tool_name in ("read_file", "view_file"):
+        args = tool_call.get("args") or {}
+        arg_path = args.get("Path") or args.get("AbsolutePath") or ""
         if arg_path and os.path.realpath(os.path.expanduser(str(arg_path))) == SKILL_PATH:
             return {"decision": "allow"}
 

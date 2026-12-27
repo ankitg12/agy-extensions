@@ -46,7 +46,7 @@ def main():
         return
 
     tool_call = payload.get("toolCall") or {}
-    if tool_call.get("name") != "read_file":
+    if tool_call.get("name") not in ("read_file", "view_file"):
         print(json.dumps({"decision": "allow"}))
         return
 
@@ -56,7 +56,7 @@ def main():
         return
 
     args = tool_call.get("args") or {}
-    path = str(args.get("Path") or "")
+    path = str(args.get("Path") or args.get("AbsolutePath") or "")
     _, ext = os.path.splitext(path.lower())
     if ext in BINARY_EXTS:
         print(json.dumps({"decision": "allow"}))

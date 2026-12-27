@@ -17,8 +17,17 @@ import time
 from pathlib import Path
 
 GUARD_CONFIG = Path.home() / ".gemini/config/agy-guard.json"
-DEFAULT_SKIP = ["read_file", "write_file", "edit_file", "ask_question", "update_steps"]
-DEFAULT_ALWAYS_SPILL = ["search_web"]
+DEFAULT_SKIP = [
+    "read_file",
+    "view_file",
+    "write_file",
+    "write_to_file",
+    "edit_file",
+    "replace_file_content",
+    "ask_question",
+    "update_steps",
+]
+DEFAULT_ALWAYS_SPILL = ["search_web", "google_search"]
 MAX_SPILL_FILES = 200
 
 

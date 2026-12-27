@@ -2,7 +2,7 @@
   "read-clamp": {
     "PreToolUse": [
       {
-        "matcher": "read_file",
+        "matcher": "read_file|view_file",
         "hooks": [
           {
             "type": "command",
@@ -42,7 +42,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "ask_question|search_web",
+        "matcher": "ask_question|search_web|google_search",
         "hooks": [
           {
             "type": "command",

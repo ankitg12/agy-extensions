@@ -73,11 +73,15 @@ DEFAULT_REPEAT_GAP = 25
 AGY_TO_OMP_TOOL = {
     "run_command": "bash",
     "read_file": "read",
+    "view_file": "read",
     "write_file": "write",
+    "write_to_file": "write",
     "edit_file": "edit",
+    "replace_file_content": "edit",
     "grep_search": "grep",
     "find_by_name": "glob",
     "search_web": "web_search",
+    "google_search": "web_search",
 }
 
 SCOPE_RE = re.compile(r"^tool(?::([a-zA-Z0-9_-]+))?(?:\(([^)]+)\))?$")
@@ -289,8 +293,8 @@ def build_haystacks(tool_name: str, args: dict) -> tuple[list[str], str]:
         cmd = str(args.get("CommandLine") or "")
         haystacks.append(cmd)
         haystacks.append(json.dumps({"command": cmd}))
-    elif tool_name == "read_file":
-        path_str = str(args.get("Path") or "")
+    elif tool_name in ("read_file", "view_file"):
+        path_str = str(args.get("Path") or args.get("AbsolutePath") or "")
         start = args.get("StartLine")
         end = args.get("EndLine")
         haystacks.append(path_str)
@@ -299,15 +303,15 @@ def build_haystacks(tool_name: str, args: dict) -> tuple[list[str], str]:
             haystacks.append(json.dumps({"path": ranged}))
         else:
             haystacks.append(json.dumps({"path": path_str}))
-    elif tool_name == "write_file":
-        path_str = str(args.get("Path") or "")
-        content = str(args.get("Content") or "")
+    elif tool_name in ("write_file", "write_to_file"):
+        path_str = str(args.get("Path") or args.get("TargetFile") or "")
+        content = str(args.get("Content") or args.get("CodeContent") or "")
         haystacks.append(content)
         haystacks.append(path_str)
         haystacks.append(json.dumps({"path": path_str, "content": content}))
-    elif tool_name == "edit_file":
-        path_str = str(args.get("Path") or "")
-        repl = str(args.get("Replacement") or "")
+    elif tool_name in ("edit_file", "replace_file_content"):
+        path_str = str(args.get("Path") or args.get("TargetFile") or "")
+        repl = str(args.get("Replacement") or args.get("ReplacementContent") or "")
         haystacks.append(repl)
         haystacks.append(path_str)
         haystacks.append(json.dumps({"path": path_str, "replacement": repl, "edits": args.get("Edits")}))
@@ -315,8 +319,12 @@ def build_haystacks(tool_name: str, args: dict) -> tuple[list[str], str]:
         path_str = str(args.get("SearchPath") or args.get("Path") or "")
         haystacks.append(path_str)
         haystacks.append(json.dumps({"path": path_str, "pattern": args.get("Query") or ""}))
-    elif tool_name == "search_web":
-        query = str(args.get("query") or "")
+    elif tool_name in ("search_web", "google_search"):
+        raw_queries = args.get("queries")
+        query = str(
+            args.get("query")
+            or (" ".join(str(q) for q in raw_queries) if isinstance(raw_queries, list) else "")
+        )
         domain = str(args.get("domain") or "")
         haystacks.append(query)
         if domain:
@@ -444,10 +452,10 @@ def check_drw_before_new_code(
 
     Returns ``(reminder_text, should_block)`` or ``(None, False)``.
     """
-    if tool_name != "write_file":
+    if tool_name not in ("write_file", "write_to_file"):
         return None, False
-    path_str = str(args.get("Path") or "")
-    content = str(args.get("Content") or "")
+    path_str = str(args.get("Path") or args.get("TargetFile") or "")
+    content = str(args.get("Content") or args.get("CodeContent") or "")
     if not path_str or len(content.splitlines()) <= DRW_LINE_THRESHOLD:
         return None, False
     target = Path(os.path.expanduser(path_str))
@@ -726,7 +734,7 @@ def _evaluate_pre_tool_use(payload: dict, spath: Path, cfg: dict) -> dict:
         state = load_state(spath)
         dirty = _advance_turn(state, payload)
 
-        if tool_name == "search_web":
+        if tool_name in ("search_web", "google_search"):
             state["last_search_web_ts"] = time.time()
             dirty = True
 
