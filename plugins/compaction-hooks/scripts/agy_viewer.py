@@ -615,6 +615,8 @@ def _wezterm_list(wez_bin: str) -> list[dict] | None:
 
 DEFAULT_VIEWER_TARGET = "window"
 VALID_VIEWER_TARGETS = {"window", "tab", "pane", "auto"}
+DEFAULT_VIEWER_SIDE = "right"
+VALID_VIEWER_SIDES = {"left", "right"}
 
 
 def _display_count() -> int | None:
@@ -628,6 +630,22 @@ def _display_count() -> int | None:
     except Exception:
         pass
     return None
+
+
+def _viewer_config() -> dict[str, Any]:
+    cfg_path = Path(
+        os.environ.get("AGY_GUARD_CONFIG")
+        or Path.home() / ".gemini" / "config" / "agy-guard.json"
+    )
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            viewer_cfg = raw.get("viewer")
+            if isinstance(viewer_cfg, dict):
+                return viewer_cfg
+    except Exception:
+        pass
+    return {}
 
 
 def _resolve_viewer_target(target: str | None = None) -> str:
@@ -646,28 +664,24 @@ def _viewer_target() -> str:
     env_val = (os.environ.get("AGY_VIEWER_TARGET") or "").strip().lower()
     if env_val in VALID_VIEWER_TARGETS:
         return env_val
-    cfg_path = Path(
-        os.environ.get("AGY_GUARD_CONFIG")
-        or Path.home() / ".gemini" / "config" / "agy-guard.json"
-    )
-    try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            viewer_cfg = raw.get("viewer")
-            if isinstance(viewer_cfg, dict):
-                val = str(viewer_cfg.get("target", "")).strip().lower()
-                if val in VALID_VIEWER_TARGETS:
-                    return val
-    except Exception:
-        pass
-    return DEFAULT_VIEWER_TARGET
+    val = str(_viewer_config().get("target", "")).strip().lower()
+    return val if val in VALID_VIEWER_TARGETS else DEFAULT_VIEWER_TARGET
 
 
-def choose_split_args(cols: int | None) -> list[str]:
+def _viewer_side() -> str:
+    env_val = (os.environ.get("AGY_VIEWER_SIDE") or "").strip().lower()
+    if env_val in VALID_VIEWER_SIDES:
+        return env_val
+    val = str(_viewer_config().get("side", "")).strip().lower()
+    return val if val in VALID_VIEWER_SIDES else DEFAULT_VIEWER_SIDE
+
+
+def choose_split_args(cols: int | None, side: str = DEFAULT_VIEWER_SIDE) -> list[str]:
+    side_flag = "--left" if side == "left" else "--right"
     if cols is not None and cols >= WIDE_COLS_THRESHOLD:
-        return ["--right", "--percent", "42"]
+        return [side_flag, "--percent", "42"]
     if cols is not None and cols >= 100:
-        return ["--right", "--percent", "48"]
+        return [side_flag, "--percent", "48"]
     return ["--bottom", "--percent", "40"]
 
 
@@ -678,6 +692,7 @@ def _build_viewer_cmd(
     script_path: str,
     list_path: Path,
     target: str,
+    side: str | None = None,
 ) -> list[str]:
     viewer_argv = [
         sys.executable or "python3",
@@ -694,7 +709,7 @@ def _build_viewer_cmd(
             "split-pane",
             "--pane-id",
             str(origin_id),
-            *choose_split_args(origin_cols),
+            *choose_split_args(origin_cols, side or _viewer_side()),
             "--",
             *viewer_argv,
         ]
@@ -764,6 +779,113 @@ def _resolve_origin_pane(origin_pane: str | None) -> int | None:
         return None
 
 
+def _ensure_viewer_pane(
+    wez_bin: str,
+    origin_id: int,
+    key: str,
+    state_dir: Path,
+    target: str | None,
+) -> int | None:
+    panes = _wezterm_list(wez_bin)
+    if panes is None:
+        return None
+
+    live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
+    if origin_id not in live_ids:
+        return None
+
+    pane_state_path = state_dir / f"{key}.pane"
+    existing_id = _read_live_pane_id(pane_state_path, live_ids)
+    if existing_id is not None:
+        return existing_id
+
+    resolved_target = _resolve_viewer_target(target)
+    origin_viewer_path = state_dir / f"origin-{origin_id}.pane"
+    if resolved_target == "pane":
+        _close_stale_origin_viewer(wez_bin, origin_viewer_path, live_ids, origin_id)
+    cmd = _build_viewer_cmd(
+        wez_bin=wez_bin,
+        origin_id=origin_id,
+        origin_cols=_origin_pane_cols(panes, origin_id),
+        script_path=str(Path(__file__).resolve()),
+        list_path=state_dir / f"{key}.list",
+        target=resolved_target,
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        new_pane_id = int(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        return None
+
+    pane_state_path.write_text(
+        json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id}),
+        encoding="utf-8",
+    )
+    if resolved_target == "pane":
+        origin_viewer_path.write_text(
+            json.dumps({"pane_id": new_pane_id, "conv_key": key}),
+            encoding="utf-8",
+        )
+    # Keep keyboard focus in the originating agy pane.
+    subprocess.run(
+        [wez_bin, "cli", "activate-pane", "--pane-id", str(origin_id)],
+        capture_output=True,
+        timeout=1.5,
+        check=False,
+    )
+    return new_pane_id
+
+
+def _resolve_reopen_key(
+    origin_id: int,
+    state_dir: Path,
+    io_dir: Path = Path("/tmp/agy-io"),
+) -> str | None:
+    origin_file = state_dir / f"origin-{origin_id}.pane"
+    with contextlib.suppress(Exception):
+        data = json.loads(origin_file.read_text(encoding="utf-8"))
+        ck = str(data.get("conv_key") or "").strip()
+        if ck and (state_dir / f"{ck}.list").exists():
+            return ck
+    conv_ptr = io_dir / f"pane-{origin_id}.conv"
+    with contextlib.suppress(Exception):
+        raw = conv_ptr.read_text(encoding="utf-8").strip()
+        ck = _safe_conv(raw) if raw else ""
+        if ck and (state_dir / f"{ck}.list").exists():
+            return ck
+    lists = [p for p in state_dir.glob("*.list") if p.is_file() and p.stat().st_size > 0]
+    if not lists:
+        return None
+    return max(lists, key=lambda p: p.stat().st_mtime).stem
+
+
+def reopen_viewer(
+    origin_pane: str | None = None,
+    *,
+    state_dir: Path = STATE_DIR,
+    target: str | None = None,
+    io_dir: Path = Path("/tmp/agy-io"),
+) -> int | None:
+    origin_id = _resolve_origin_pane(origin_pane)
+    if origin_id is None:
+        return None
+    wez_bin = _wezterm_bin()
+    if not wez_bin:
+        return None
+    key = _resolve_reopen_key(origin_id, state_dir, io_dir)
+    if not key:
+        return None
+    lock_path = state_dir / f"{key}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            return _ensure_viewer_pane(wez_bin, origin_id, key, state_dir, target)
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
 def notify_search_result(
     md_path: Path,
     conv_id: str,
@@ -783,63 +905,13 @@ def notify_search_result(
     key = _safe_conv(conv_id)
     lock_path = state_dir / f"{key}.lock"
     list_path = state_dir / f"{key}.list"
-    pane_state_path = state_dir / f"{key}.pane"
 
     with lock_path.open("a+", encoding="utf-8") as lock_f:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
             with list_path.open("a", encoding="utf-8") as lf:
                 lf.write(str(md_path) + "\n")
-
-            panes = _wezterm_list(wez_bin)
-            if panes is None:
-                return None
-
-            live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
-            if origin_id not in live_ids:
-                return None
-
-            existing_id = _read_live_pane_id(pane_state_path, live_ids)
-            if existing_id is not None:
-                return existing_id
-
-            resolved_target = _resolve_viewer_target(target)
-            origin_viewer_path = state_dir / f"origin-{origin_id}.pane"
-            if resolved_target == "pane":
-                _close_stale_origin_viewer(wez_bin, origin_viewer_path, live_ids, origin_id)
-            cmd = _build_viewer_cmd(
-                wez_bin=wez_bin,
-                origin_id=origin_id,
-                origin_cols=_origin_pane_cols(panes, origin_id),
-                script_path=str(Path(__file__).resolve()),
-                list_path=list_path,
-                target=resolved_target,
-            )
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
-            if proc.returncode != 0:
-                return None
-            try:
-                new_pane_id = int(proc.stdout.strip().splitlines()[-1])
-            except (IndexError, ValueError):
-                return None
-
-            pane_state_path.write_text(
-                json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id}),
-                encoding="utf-8",
-            )
-            if resolved_target == "pane":
-                origin_viewer_path.write_text(
-                    json.dumps({"pane_id": new_pane_id, "conv_key": key}),
-                    encoding="utf-8",
-                )
-            # Keep keyboard focus in the originating agy pane.
-            subprocess.run(
-                [wez_bin, "cli", "activate-pane", "--pane-id", str(origin_id)],
-                capture_output=True,
-                timeout=1.5,
-                check=False,
-            )
-            return new_pane_id
+            return _ensure_viewer_pane(wez_bin, origin_id, key, state_dir, target)
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
@@ -1313,6 +1385,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="WezTerm split-pane viewer for agy WebSearch, Compaction, IO, and tool calls.")
     parser.add_argument("--watch", type=Path, help="Playlist file of spilled .md/.io.json paths to watch.")
     parser.add_argument("--origin-pane", type=int, default=None, help="Originating WezTerm pane ID.")
+    parser.add_argument("--reopen", action="store_true", help="Reopen the saved live viewer split for --origin-pane.")
     parser.add_argument("--notify", type=Path, help="Append a spilled .md file and open/reuse the viewer pane.")
     parser.add_argument("--conv", default="session", help="Conversation ID for --notify.")
     parser.add_argument("--render", type=Path, help="Render a single spilled .md/.io.json file to stdout and exit.")
@@ -1336,6 +1409,9 @@ def main() -> int:
     if args.render is not None:
         sys.stdout.write(render_search_markdown(args.render, index=1))
         return 0
+    if args.reopen:
+        origin_arg = str(args.origin_pane) if args.origin_pane is not None else None
+        return 0 if reopen_viewer(origin_arg) is not None else 1
     if args.notify is not None:
         notify_search_result(args.notify, args.conv)
         return 0
