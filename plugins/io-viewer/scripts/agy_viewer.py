@@ -1152,53 +1152,15 @@ def _handle_playlist_key(ch: bytes, latest_md: Path | None, wez_bin: str | None)
 OV_SECTION_DELIMITER = "^━━━"
 
 
-def _ensure_ov_gruvbox_config(state_dir: Path = STATE_DIR) -> Path | None:
-    is_dark = _viewer_theme_is_dark()
-    cfg_path = state_dir / ("ov-gruvbox-dark.yaml" if is_dark else "ov-gruvbox-light.yaml")
-    if is_dark:
-        bg, fg, border, mark_bg, mark_fg = "#3c3836", "#ebdbb2", "#504945", "#d79921", "#1d2021"
-    else:
-        bg, fg, border, mark_bg, mark_fg = "#ebdbb2", "#282828", "#d5c4a1", "#fabd2f", "#282828"
-    yaml_body = (
-        "General:\n"
-        "  Style:\n"
-        "    SectionLine:\n"
-        f'      Background: "{bg}"\n'
-        f'      Foreground: "{fg}"\n'
-        "      Bold: true\n"
-        "    SectionHeaderBorder:\n"
-        f'      Foreground: "{border}"\n'
-        "    MarkLine:\n"
-        f'      Background: "{mark_bg}"\n'
-        f'      Foreground: "{mark_fg}"\n'
-        "    SearchHighlight:\n"
-        f'      Background: "{mark_bg}"\n'
-        f'      Foreground: "{mark_fg}"\n'
-    )
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        if not cfg_path.exists() or cfg_path.read_text(encoding="utf-8") != yaml_body:
-            cfg_path.write_text(yaml_body, encoding="utf-8")
-        return cfg_path
-    except OSError:
-        return None
-
-
-def _build_ov_cmd(ov_bin: str, *, state_dir: Path = STATE_DIR) -> list[str]:
-    cmd = [ov_bin]
-    cfg_path = _ensure_ov_gruvbox_config(state_dir)
-    if cfg_path is not None:
-        cmd.extend(["--config", str(cfg_path)])
-    cmd.extend(
-        [
-            "--follow-section",
-            "--section-delimiter",
-            OV_SECTION_DELIMITER,
-            "--section-header",
-            "--wrap=char",
-        ]
-    )
-    return cmd
+def _build_ov_cmd(ov_bin: str) -> list[str]:
+    return [
+        ov_bin,
+        "--follow-section",
+        "--section-delimiter",
+        OV_SECTION_DELIMITER,
+        "--section-header",
+        "--wrap=char",
+    ]
 
 
 def _drain_playlist_to_writer(list_path: Path, writer: Any, seen: int) -> int:
