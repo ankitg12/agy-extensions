@@ -8,8 +8,8 @@ import sys
 import time
 from pathlib import Path
 
-DEFAULT_WARN_TOKENS = 100_000
-DEFAULT_ALERT_TOKENS = 125_000
+DEFAULT_WARN_TOKENS = 200_000
+DEFAULT_ALERT_TOKENS = 250_000
 
 
 def safe_id(conv_id: str) -> str:
