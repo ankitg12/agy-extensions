@@ -586,7 +586,9 @@ def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
         pass
 
 
-def _handle_post_tool_use(payload: dict, conv_id: str, qpath: Path, cfg: dict) -> None:
+def _handle_post_tool_use(
+    payload: dict, conv_id: str, qpath: Path, cfg: dict, *, is_subagent: bool = False
+) -> None:
     tool_call = payload.get("toolCall") or {}
     name = str(tool_call.get("name") or "")
     if not name or name in set(cfg["skip_tools"]):
@@ -603,7 +605,8 @@ def _handle_post_tool_use(payload: dict, conv_id: str, qpath: Path, cfg: dict) -
     _sync_transcript_best_effort(conv_id, cfg)
     append_stream(record, cfg, conv_id)
     jsonl_rec = append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
-    _maybe_notify_viewer(jsonl_rec, conv_id, cfg)
+    if not is_subagent:
+        _maybe_notify_viewer(jsonl_rec, conv_id, cfg)
     with contextlib.suppress(Exception), qpath.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
 
@@ -647,19 +650,44 @@ def _drain_queue_response(event: str, conv_id: str, qpath: Path, cfg: dict) -> d
     }
 
 
-def _close_stale_viewer_on_session_start(conv_id: str) -> None:
-    if not os.environ.get("WEZTERM_PANE"):
-        return
-    try:
-        hook_dir = str(Path(__file__).resolve().parent)
-        if hook_dir not in sys.path:
-            sys.path.insert(0, hook_dir)
-        import agy_viewer
+def _load_viewer_module():
+    hook_dir = str(Path(__file__).resolve().parent)
+    if hook_dir not in sys.path:
+        sys.path.insert(0, hook_dir)
+    import agy_viewer
 
-        keep_key = agy_viewer._safe_conv(conv_id) if conv_id else None
-        agy_viewer.close_viewer(keep_conv_key=keep_key)
+    return agy_viewer
+
+
+def _is_subagent(payload: dict) -> bool:
+    try:
+        return _load_viewer_module().is_subagent_payload(payload)
     except Exception:
-        pass
+        return False
+
+
+def _any_wezterm_popup_enabled(cfg: dict) -> bool:
+    return any(
+        cfg.get(flag, default)
+        for flag, default in (
+            ("wezterm_popup_writes", True),
+            ("wezterm_popup_edits", False),
+            ("wezterm_popup_reads", False),
+            ("wezterm_popup_cmds", False),
+        )
+    )
+
+
+def _sync_session_viewer(conv_id: str, cfg: dict) -> None:
+    if (
+        not conv_id
+        or os.environ.get("AGY_NO_WEZTERM_POPUP")
+        or not os.environ.get("WEZTERM_PANE")
+        or not _any_wezterm_popup_enabled(cfg)
+    ):
+        return
+    with contextlib.suppress(Exception):
+        _load_viewer_module().ensure_session_viewer(conv_id)
 
 
 def main() -> None:
@@ -672,14 +700,15 @@ def main() -> None:
     event = payload.get("hookEventName", "")
     conv_id = payload.get("conversationId", "")
     qpath = queue_path(conv_id)
+    is_sub = _is_subagent(payload)
 
     cfg = load_config()
     if event == "SessionStart":
         with contextlib.suppress(FileNotFoundError):
             qpath.unlink()
-        if cfg["enabled"]:
+        if cfg["enabled"] and not is_sub:
             write_pane_conv_pointer(conv_id, cfg)
-            _close_stale_viewer_on_session_start(conv_id)
+            _sync_session_viewer(conv_id, cfg)
         print(json.dumps({}))
         return
 
@@ -687,10 +716,11 @@ def main() -> None:
         print(json.dumps({}))
         return
 
-    write_pane_conv_pointer(conv_id, cfg)
+    if not is_sub:
+        write_pane_conv_pointer(conv_id, cfg)
 
     if event == "PostToolUse":
-        _handle_post_tool_use(payload, conv_id, qpath, cfg)
+        _handle_post_tool_use(payload, conv_id, qpath, cfg, is_subagent=is_sub)
         print(json.dumps({}))
         return
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -99,6 +98,7 @@ from viewer_wezterm import (  # noqa: E402, F401
     _guard_config_path,
     _kill_pane,
     _open_in_editor,
+    _origin_lock,
     _origin_pane_alive,
     _origin_pane_cols,
     _read_live_pane_id,
@@ -114,8 +114,10 @@ from viewer_wezterm import (  # noqa: E402, F401
     _wezterm_list,
     choose_split_args,
     close_viewer,
+    ensure_session_viewer,
     find_live_viewer_pane,
     flip_viewer_side,
+    is_subagent_payload,
     jump_viewer_to_line,
     reopen_viewer,
 )
@@ -138,25 +140,20 @@ def notify_search_result(
 
     state_dir.mkdir(parents=True, exist_ok=True)
     key = _safe_conv(conv_id)
-    lock_path = state_dir / f"{key}.lock"
     list_path = state_dir / f"{key}.list"
 
-    with lock_path.open("a+", encoding="utf-8") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            with list_path.open("a", encoding="utf-8") as lf:
-                lf.write(str(md_path) + "\n")
-            sync_stream_file(list_path)
-            return _ensure_viewer_pane(
-                wez_bin,
-                origin_id,
-                key,
-                state_dir,
-                target,
-                script_path=str(Path(__file__).resolve()),
-            )
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    with _origin_lock(state_dir, origin_id):
+        with list_path.open("a", encoding="utf-8") as lf:
+            lf.write(str(md_path) + "\n")
+        sync_stream_file(list_path)
+        return _ensure_viewer_pane(
+            wez_bin,
+            origin_id,
+            key,
+            state_dir,
+            target,
+            script_path=str(Path(__file__).resolve()),
+        )
 
 
 def notify_io_record(
@@ -557,7 +554,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--close", action="store_true", help="Close any live viewer split owned by --origin-pane.")
     parser.add_argument("--keep-conv", default="", help="With --close, keep the viewer open if it already shows this conversation ID.")
     parser.add_argument("--notify", type=Path, help="Append a spilled .md file and open/reuse the viewer pane.")
-    parser.add_argument("--conv", default="session", help="Conversation ID for --notify.")
+    parser.add_argument("--conv", default="", help="Conversation ID for --notify or --reopen.")
     parser.add_argument("--render", type=Path, help="Render a single spilled .md/.io.json file to stdout and exit.")
     parser.add_argument("--show-io", action="store_true", help="Show or jump to recorded read/edit/write ops for a file in the WezTerm split.")
     parser.add_argument("--show-tool", action="store_true", help="Show or jump to a clicked agy tool call (Bash, Read, Edit, Create, WebSearch).")
@@ -576,6 +573,9 @@ def _dispatch_pane_lifecycle(args: argparse.Namespace) -> int | None:
         close_viewer(origin_arg, keep_conv_key=keep_key)
         return 0
     if args.reopen:
+        if args.conv and not (args.refresh or args.only_if_open or args.flip_side):
+            pane = ensure_session_viewer(args.conv, origin_arg)
+            return 0 if pane is not None else 1
         pane = reopen_viewer(
             origin_arg,
             refresh=args.refresh,
@@ -601,7 +601,7 @@ def main() -> int:
     if lifecycle_rc is not None:
         return lifecycle_rc
     if args.notify is not None:
-        notify_search_result(args.notify, args.conv)
+        notify_search_result(args.notify, args.conv or "session")
         return 0
     if args.watch is not None:
         return watch_playlist(args.watch, args.origin_pane)

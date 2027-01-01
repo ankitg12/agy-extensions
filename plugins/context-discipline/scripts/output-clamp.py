@@ -154,6 +154,21 @@ SEARCH_WEB_INSTALL_REMINDER = (
 )
 
 
+def _maybe_notify_search_viewer(spill_path: Path | None, conv_id: str, payload: dict) -> None:
+    if spill_path is None:
+        return
+    try:
+        hook_dir = str(Path(__file__).resolve().parent)
+        if hook_dir not in sys.path:
+            sys.path.insert(0, hook_dir)
+        import agy_viewer
+
+        if not agy_viewer.is_subagent_payload(payload):
+            agy_viewer.notify_search_result(spill_path, conv_id)
+    except Exception:
+        pass
+
+
 def main() -> None:
     try:
         payload = json.load(sys.stdin)
@@ -200,16 +215,8 @@ def main() -> None:
         spill_note = "Could not spill full output to disk."
 
     extra_note = SEARCH_WEB_INSTALL_REMINDER if name == "search_web" else ""
-    if name == "search_web" and spill_path is not None and cfg.get("wezterm_popup"):
-        try:
-            hook_dir = str(Path(__file__).resolve().parent)
-            if hook_dir not in sys.path:
-                sys.path.insert(0, hook_dir)
-            import agy_viewer
-
-            agy_viewer.notify_search_result(spill_path, conv_id)
-        except Exception:
-            pass
+    if name == "search_web" and cfg.get("wezterm_popup"):
+        _maybe_notify_search_viewer(spill_path, conv_id, payload)
 
     if not changed:
         if spill_path is None:

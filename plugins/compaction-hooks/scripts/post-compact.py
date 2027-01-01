@@ -174,13 +174,15 @@ def write_compaction_summary_md(
         return None
 
 
-def _notify_compaction_pane(summary_md: Path, conv_id: str) -> bool:
+def _notify_compaction_pane(summary_md: Path, conv_id: str, payload: dict | None = None) -> bool:
     """Display the compaction summary in the per-conversation WezTerm viewer pane."""
     if os.environ.get("AGY_NO_WEZTERM_POPUP") or not os.environ.get("WEZTERM_PANE"):
         return False
     try:
-        from agy_viewer import notify_search_result
+        from agy_viewer import is_subagent_payload, notify_search_result
 
+        if is_subagent_payload(payload):
+            return False
         return bool(notify_search_result(summary_md, conv_id))
     except Exception:
         return False
@@ -216,6 +218,7 @@ def _handle_compaction(
     checkpoint_step: int | None,
     summary_text: str | None,
     cfg: dict,
+    payload: dict | None = None,
 ) -> dict:
     rearmed = rearm_on_compaction(conv_id, state_dir=base_dir)
     write_json(state_file, _build_state(tok_i, checkpoint_step))
@@ -232,7 +235,7 @@ def _handle_compaction(
             spill_dir=cfg["compaction_spill_dir"],
         )
         if summary_md is not None and cfg["compaction_wezterm_popup"]:
-            _notify_compaction_pane(summary_md, conv_id)
+            _notify_compaction_pane(summary_md, conv_id, payload)
 
     label = _format_compaction_label(prev_tokens, tok_i, checkpoint_step)
     rearmed_str = ", ".join(rearmed) if rearmed else "none"
@@ -298,6 +301,7 @@ def evaluate(payload: dict, *, state_dir: str | None = None) -> dict:
             checkpoint_step=cp_step,
             summary_text=summary_text,
             cfg=load_config(),
+            payload=payload,
         )
 
     next_state = _build_state(tok_i, cp_step)

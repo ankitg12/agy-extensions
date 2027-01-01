@@ -236,6 +236,27 @@ def _kill_pane(wez_bin: str, pane_id: int) -> None:
         )
 
 
+def is_subagent_payload(payload: dict[str, Any] | None) -> bool:
+    """Return True when a hook payload belongs to a child subagent conversation."""
+    if not payload:
+        return False
+    conv_id = str(payload.get("conversationId") or "").strip()
+    root_id = str(payload.get("rootConversationId") or "").strip()
+    return bool(root_id and conv_id and root_id != conv_id)
+
+
+@contextlib.contextmanager
+def _origin_lock(state_dir: Path, origin_id: int):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / f"origin-{origin_id}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
 def _read_origin_viewer(state_path: Path, live_ids: set[int]) -> tuple[int, str] | None:
     if not state_path.exists():
         return None
@@ -458,6 +479,44 @@ def _ensure_viewer_pane(
     return new_pane_id
 
 
+def _close_viewer_unlocked(
+    origin_id: int,
+    origin_viewer_path: Path,
+    *,
+    keep_conv_key: str | None,
+    state_dir: Path,
+) -> bool:
+    if not origin_viewer_path.exists():
+        return False
+    try:
+        saved = json.loads(origin_viewer_path.read_text(encoding="utf-8"))
+        saved_pane_id = int(saved.get("pane_id", -1))
+        saved_conv_key = str(saved.get("conv_key") or "").strip()
+    except Exception:
+        with contextlib.suppress(OSError):
+            origin_viewer_path.unlink()
+        return False
+
+    if keep_conv_key and saved_conv_key == keep_conv_key:
+        return False
+
+    wez_bin = _hook("_wezterm_bin", _wezterm_bin)()
+    panes = _wezterm_list(wez_bin) if wez_bin else None
+    if not wez_bin or panes is None:
+        return False
+    live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
+    closed = False
+    if saved_pane_id in live_ids and saved_pane_id != origin_id:
+        _kill_pane(wez_bin, saved_pane_id)
+        closed = True
+    with contextlib.suppress(OSError):
+        origin_viewer_path.unlink()
+    if saved_conv_key:
+        with contextlib.suppress(OSError):
+            (state_dir / f"{saved_conv_key}.pane").unlink()
+    return closed
+
+
 def close_viewer(
     origin_pane: str | None = None,
     *,
@@ -480,36 +539,29 @@ def close_viewer(
     origin_viewer_path = state_dir / f"origin-{origin_id}.pane"
     if not origin_viewer_path.exists():
         return False
+    with _origin_lock(state_dir, origin_id):
+        return _close_viewer_unlocked(
+            origin_id, origin_viewer_path, keep_conv_key=keep_conv_key, state_dir=state_dir
+        )
 
-    try:
-        saved = json.loads(origin_viewer_path.read_text(encoding="utf-8"))
-        saved_pane_id = int(saved.get("pane_id", -1))
-        saved_conv_key = str(saved.get("conv_key") or "").strip()
-    except Exception:
-        with contextlib.suppress(OSError):
-            origin_viewer_path.unlink()
-        return False
 
-    if keep_conv_key and saved_conv_key == keep_conv_key:
-        return False
-
-    wez_bin = _hook("_wezterm_bin", _wezterm_bin)()
-    if not wez_bin:
-        return False
-    panes = _wezterm_list(wez_bin)
-    if panes is None:
-        return False
-    live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
-    closed = False
-    if saved_pane_id in live_ids and saved_pane_id != origin_id:
-        _kill_pane(wez_bin, saved_pane_id)
-        closed = True
-    with contextlib.suppress(OSError):
-        origin_viewer_path.unlink()
-    if saved_conv_key:
-        with contextlib.suppress(OSError):
-            (state_dir / f"{saved_conv_key}.pane").unlink()
-    return closed
+def ensure_session_viewer(
+    conv_id: str,
+    origin_pane: str | None = None,
+    *,
+    state_dir: Path = STATE_DIR,
+    target: str | None = None,
+    script_path: str | None = None,
+) -> int | None:
+    """Open (or switch to) the split-pane viewer for a top-level `conv_id`."""
+    origin_id = _resolve_origin_pane(origin_pane)
+    wez_bin = _hook("_wezterm_bin", _wezterm_bin)() if origin_id is not None else None
+    if origin_id is None or not wez_bin:
+        return None
+    with _origin_lock(state_dir, origin_id):
+        return _ensure_viewer_pane(
+            wez_bin, origin_id, _safe_conv(conv_id), state_dir, target, script_path=script_path
+        )
 
 
 def _resolve_reopen_key(
@@ -557,22 +609,17 @@ def reopen_viewer(
     key = _resolve_reopen_key(origin_id, state_dir, io_dir)
     if not key:
         return None
-    lock_path = state_dir / f"{key}.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            return _ensure_viewer_pane(
-                wez_bin,
-                origin_id,
-                key,
-                state_dir,
-                target,
-                refresh=refresh,
-                only_if_open=only_if_open,
-                side=new_side,
-            )
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    with _origin_lock(state_dir, origin_id):
+        return _ensure_viewer_pane(
+            wez_bin,
+            origin_id,
+            key,
+            state_dir,
+            target,
+            refresh=refresh,
+            only_if_open=only_if_open,
+            side=new_side,
+        )
 
 
 def _open_in_editor(md_path: Path) -> None:
