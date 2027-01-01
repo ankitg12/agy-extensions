@@ -647,6 +647,21 @@ def _drain_queue_response(event: str, conv_id: str, qpath: Path, cfg: dict) -> d
     }
 
 
+def _close_stale_viewer_on_session_start(conv_id: str) -> None:
+    if not os.environ.get("WEZTERM_PANE"):
+        return
+    try:
+        hook_dir = str(Path(__file__).resolve().parent)
+        if hook_dir not in sys.path:
+            sys.path.insert(0, hook_dir)
+        import agy_viewer
+
+        keep_key = agy_viewer._safe_conv(conv_id) if conv_id else None
+        agy_viewer.close_viewer(keep_conv_key=keep_key)
+    except Exception:
+        pass
+
+
 def main() -> None:
     try:
         payload = json.load(sys.stdin)
@@ -664,6 +679,7 @@ def main() -> None:
             qpath.unlink()
         if cfg["enabled"]:
             write_pane_conv_pointer(conv_id, cfg)
+            _close_stale_viewer_on_session_start(conv_id)
         print(json.dumps({}))
         return
 
