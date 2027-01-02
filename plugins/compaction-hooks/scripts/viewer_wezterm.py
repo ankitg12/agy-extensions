@@ -386,7 +386,7 @@ def _close_panes_before_spawn(
         with contextlib.suppress(OSError):
             pane_state_path.unlink()
 
-    if resolved_target == "pane" and _close_stale_origin_viewer(
+    if _close_stale_origin_viewer(
         wez_bin, origin_viewer_path, live_ids, origin_id, state_dir=state_dir
     ):
         closed_any = True
@@ -519,11 +519,10 @@ def _ensure_viewer_pane(
         json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id, "active_stream": True}),
         encoding="utf-8",
     )
-    if resolved_target == "pane":
-        origin_viewer_path.write_text(
-            json.dumps({"pane_id": new_pane_id, "conv_key": key}),
-            encoding="utf-8",
-        )
+    origin_viewer_path.write_text(
+        json.dumps({"pane_id": new_pane_id, "conv_key": key}),
+        encoding="utf-8",
+    )
     subprocess.run(
         [wez_bin, "cli", "activate-pane", "--pane-id", str(origin_id)],
         capture_output=True,

@@ -19,6 +19,7 @@ import sys
 import termios
 import time
 import tty
+from collections.abc import Callable
 from pathlib import Path
 
 _HERE = str(Path(__file__).resolve().parent)
@@ -191,8 +192,10 @@ def notify_io_record(
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     kind = str(rec.get("kind") or "io").lower()
-    out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-{kind}-{int(time.time() * 1000)}.io.json"
-    out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-{kind}-{time.time_ns()}-{os.getpid()}.io.json"
+    tmp_path = out_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, out_path)
     pane_id = notify_search_result(
         out_path, conv_id, origin_pane=str(origin_id), state_dir=state_dir, target=target
     )
@@ -317,11 +320,13 @@ def show_io_for_path(
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-io-{int(time.time() * 1000)}.io.json"
-    out_path.write_text(
+    out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-io-{time.time_ns()}-{os.getpid()}.io.json"
+    tmp_path = out_path.with_suffix(".tmp")
+    tmp_path.write_text(
         json.dumps({"path": resolved_src, "line": open_line, "records": matched}, ensure_ascii=False),
         encoding="utf-8",
     )
+    os.replace(tmp_path, out_path)
     pane = notify_search_result(out_path, conv_id, origin_pane=pane_id, state_dir=state_dir)
     if Path(resolved_src).suffix.lower() in IMAGE_EXTS:
         ensure_image_pane(
@@ -534,26 +539,31 @@ def _drain_playlist_fallback(
     return seen, latest_md
 
 
-def _watch_playlist_fallback(list_path: Path, origin_pane: int | None) -> int:
-    wez_bin = _wezterm_bin()
-    seen = 0
-    latest_md: Path | None = None
-    ticks = 0
+def _run_cbreak_watch_loop(
+    step_fn: Callable[[], None],
+    key_fn: Callable[[bytes], bool],
+    origin_pane: int | None,
+    wez_bin: str | None,
+    *,
+    interval: float = 0.25,
+    alive_every: int = 12,
+) -> int:
     stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     old_tty = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
+    ticks = 0
     try:
         if stdin_fd is not None:
             tty.setcbreak(stdin_fd)
         while True:
-            seen, latest_md = _drain_playlist_fallback(list_path, seen, latest_md)
+            step_fn()
             if stdin_fd is not None:
-                ready, _, _ = select.select([stdin_fd], [], [], 0.2)
-                if ready and _handle_playlist_key(os.read(stdin_fd, 8), latest_md, wez_bin):
+                ready, _, _ = select.select([stdin_fd], [], [], interval)
+                if ready and key_fn(os.read(stdin_fd, 8)):
                     return 0
             else:
-                time.sleep(0.2)
+                time.sleep(interval)
             ticks += 1
-            if ticks % 15 == 0 and not _origin_pane_alive(wez_bin, origin_pane):
+            if ticks % alive_every == 0 and not _origin_pane_alive(wez_bin, origin_pane):
                 return 0
     except KeyboardInterrupt:
         return 0
@@ -561,6 +571,23 @@ def _watch_playlist_fallback(list_path: Path, origin_pane: int | None) -> int:
         if stdin_fd is not None and old_tty is not None:
             with contextlib.suppress(Exception):
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+
+
+def _watch_playlist_fallback(list_path: Path, origin_pane: int | None) -> int:
+    wez_bin = _wezterm_bin()
+    state: dict[str, Any] = {"seen": 0, "latest": None}
+
+    def step() -> None:
+        state["seen"], state["latest"] = _drain_playlist_fallback(list_path, state["seen"], state["latest"])
+
+    return _run_cbreak_watch_loop(
+        step,
+        lambda ch: _handle_playlist_key(ch, state["latest"], wez_bin),
+        origin_pane,
+        wez_bin,
+        interval=0.2,
+        alive_every=15,
+    )
 
 
 def _draw_native_image(wez_bin: str | None, img_path: Path) -> None:
@@ -607,35 +634,23 @@ def watch_image(image_state_path: Path, origin_pane: int | None) -> int:
     sys.stdout.write("\033]2;agy image\007")
     sys.stdout.flush()
     wez_bin = _wezterm_bin()
-    last_mtime = -1.0
-    current_img: Path | None = None
-    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-    old_tty = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
-    ticks = 0
-    try:
-        if stdin_fd is not None:
-            tty.setcbreak(stdin_fd)
-        while True:
-            mtime, img = _read_image_pointer(image_state_path)
-            if img is not None and mtime != last_mtime:
-                last_mtime = mtime
-                current_img = img
-                _draw_native_image(wez_bin, img)
-            if stdin_fd is not None:
-                ready, _, _ = select.select([stdin_fd], [], [], 0.25)
-                if ready and _handle_image_key(os.read(stdin_fd, 8), current_img):
-                    return 0
-            else:
-                time.sleep(0.25)
-            ticks += 1
-            if ticks % 12 == 0 and not _origin_pane_alive(wez_bin, origin_pane):
-                return 0
-    except KeyboardInterrupt:
-        return 0
-    finally:
-        if stdin_fd is not None and old_tty is not None:
-            with contextlib.suppress(Exception):
-                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+    state: dict[str, Any] = {"mtime": -1.0, "img": None}
+
+    def step() -> None:
+        mtime, img = _read_image_pointer(image_state_path)
+        if img is not None and mtime != state["mtime"]:
+            state["mtime"] = mtime
+            state["img"] = img
+            _draw_native_image(wez_bin, img)
+
+    return _run_cbreak_watch_loop(
+        step,
+        lambda ch: _handle_image_key(ch, state["img"]),
+        origin_pane,
+        wez_bin,
+        interval=0.25,
+        alive_every=12,
+    )
 
 
 def watch_playlist(list_path: Path, origin_pane: int | None) -> int:
