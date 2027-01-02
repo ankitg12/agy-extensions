@@ -55,7 +55,23 @@ BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
 CODE_RE = re.compile(r"`([^`]+)`")
 REDIRECT_HOST = "vertexaisearch.cloud.google.com"
 MAX_LABEL_LEN = 72
-_IO_KIND_STYLE = {"read": CYAN, "edit": YELLOW, "write": GREEN, "cmd": MAGENTA, "image": MAGENTA}
+_IO_KIND_STYLE = {
+    "read": CYAN,
+    "edit": YELLOW,
+    "write": GREEN,
+    "cmd": MAGENTA,
+    "image": MAGENTA,
+    "user": BLUE,
+    "input": BLUE,
+    "skill": GREEN,
+    "rule": YELLOW,
+    "inject": MAGENTA,
+}
+_INPUT_KINDS = {"user", "input", "skill", "rule", "inject"}
+_ABS_IMAGE_PATH_RE = re.compile(
+    r"(?:~|/[A-Za-z0-9._/@+-]+)\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|heif|svg|ico|avif)\b",
+    re.I,
+)
 
 
 def _hook(name: str, default: Any) -> Any:
@@ -449,10 +465,24 @@ def _render_image_placeholder(src_path: Path) -> list[str]:
     ]
 
 
+def _render_markdown_with_bat(body: str) -> list[str]:
+    bat_bin = _find_cli("bat")
+    if bat_bin and body:
+        rendered = _run_formatter(
+            [bat_bin, "--paging=never", "--color=always", "--style=plain", f"--theme={_bat_theme()}", "-l", "md"],
+            input_text=body + "\n",
+        )
+        if rendered is not None:
+            return rendered.splitlines()
+    return body.splitlines()
+
+
 def _render_io_record_body(kind: str, src_path: Path, rec: dict) -> list[str]:
     body = str(rec.get("body") or "")
     if kind == "image" or (kind in ("read", "write") and src_path.suffix.lower() in IMAGE_EXTS):
         return _render_image_placeholder(src_path)
+    if kind in _INPUT_KINDS:
+        return _render_markdown_with_bat(body)
     if kind == "edit":
         rendered = _render_edit_with_delta(src_path, body)
         return rendered.splitlines() if rendered is not None else _render_plain_edit_body(body)
@@ -476,14 +506,18 @@ def _format_io_header(
     ts = time.strftime("%H:%M:%S")
     has_src_file = bool(src_str)
     is_image = has_src_file and src_path.suffix.lower() in IMAGE_EXTS
+    first_kind = str(records[0].get("kind") or "").lower() if records and isinstance(records[0], dict) else ""
     open_label = "Open image" if is_image else ("Open in VS Code" if has_src_file else "Open raw JSON")
     open_link = osc8(file_uri(src_path, line_num), open_label, style=f"{GREEN}{UNDERLINE}")
     short_path = src_str.replace(str(Path.home()), "~", 1) if src_str else io_path.name
-    compact_name = src_path.name if has_src_file else str(data.get("title") or io_path.name)
-    if has_src_file and len(records) == 1 and records[0].get("summary"):
-        compact_title = f"{compact_name} ({records[0]['summary']})"
+    if first_kind in _INPUT_KINDS and data.get("title"):
+        compact_title = str(data["title"])
     else:
-        compact_title = compact_name
+        compact_name = src_path.name if has_src_file else str(data.get("title") or io_path.name)
+        if has_src_file and len(records) == 1 and records[0].get("summary"):
+            compact_title = f"{compact_name} ({records[0]['summary']})"
+        else:
+            compact_title = compact_name
     header_line = (
         osc8(file_uri(src_path, line_num), compact_title, style=f"{BOLD}{CYAN}{UNDERLINE}")
         if has_src_file
@@ -633,6 +667,30 @@ def stream_paths_for_list(list_path: Path, theme_slug: str | None = None) -> tup
         list_path.with_name(f"{stem}.{slug}.stream.ansi"),
         list_path.with_name(f"{stem}.{slug}.stream.idx"),
     )
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically replace *path* so `ov --follow-name` picks up theme re-renders without flicker."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def extract_image_path(text: str) -> Path | None:
+    """Return the first existing local image path mentioned in *text*, or None."""
+    if not text:
+        return None
+    direct = text.strip()
+    if direct and "\n" not in direct and Path(direct).suffix.lower() in IMAGE_EXTS:
+        cand = Path(os.path.expanduser(direct))
+        if cand.is_file():
+            return cand
+    for match in _ABS_IMAGE_PATH_RE.finditer(text):
+        cand = Path(os.path.expanduser(match.group(0)))
+        if cand.is_file():
+            return cand
+    return None
 
 
 def active_stream_path_for_list(list_path: Path) -> Path:

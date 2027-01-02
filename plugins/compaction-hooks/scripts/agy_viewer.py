@@ -180,11 +180,13 @@ def notify_io_record(
     rec_path = _record_realpath(rec)
     open_line = rec.get("start") if isinstance(rec.get("start"), int) and rec["start"] > 0 else None
     summary = str(rec.get("summary") or "")
-    short_name = (
-        rec_path.replace(str(Path.home()), "~", 1)
-        if rec_path
-        else str(rec.get("target") or "IO")
-    )
+    kind = str(rec.get("kind") or "io").lower()
+    if kind in ("user", "input", "skill", "rule", "inject"):
+        short_name = str(rec.get("tool") or kind.upper())
+    elif rec_path:
+        short_name = rec_path.replace(str(Path.home()), "~", 1)
+    else:
+        short_name = str(rec.get("target") or "IO")
     title = f"{short_name} ({summary})" if summary else short_name
     payload: dict[str, object] = {
         "path": rec_path,
@@ -193,7 +195,6 @@ def notify_io_record(
         "records": [rec],
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    kind = str(rec.get("kind") or "io").lower()
     out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-{kind}-{time.time_ns()}-{os.getpid()}.io.json"
     tmp_path = out_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")

@@ -10,7 +10,7 @@ import json
 import os
 import re
 import textwrap
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 DEFAULT_JSONL_DIR = Path("/tmp/agy-io")
@@ -25,6 +25,22 @@ CYAN, GREEN, YELLOW, RED, MAGENTA, BLUE = (
     "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[35m", "\033[34m",
 )
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>\s*(.*?)\s*</ADDITIONAL_METADATA>", re.DOTALL)
+_SKILL_TAG_RE = re.compile(r"<SKILL>\s*(.*?)\s*</SKILL>", re.DOTALL)
+_SKILL_HDR_RE = re.compile(r"([^\n]+?)\s+is a \[([^\]]+)\]:")
+_SKILL_PATH_RE = re.compile(r"The path to the skill file is:\s*\n([^\s\n]+)")
+_RULE_TAG_RE = re.compile(r"<system-reminder([^>]*)>\s*(.*?)\s*</system-reminder>", re.DOTALL)
+_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+_SYS_WRAP_RE = re.compile(
+    r"^The following is a <SYSTEM_MESSAGE>.*?attention to\.\s*<SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>\s*$",
+    re.DOTALL,
+)
+_TIME_LINE_RE = re.compile(r"^The current local time is:[^\n]*\n?")
+_MENTION_BOILERPLATE = (
+    "The user has mentioned some items in the form @[ITEM]. "
+    "Here is extra information about the items that were mentioned by the user, "
+    "in the order that they appear:"
+)
 
 
 def load_watch_config(cfg_path: Path | None = None) -> dict:
@@ -246,68 +262,132 @@ def _format_tool_call(tc: dict) -> tuple[str, str, str, str]:
     return label, compact[:140], "starting", pretty
 
 
+def _parse_user_injected_meta(raw: str, prompt: str, ts: str, sid: str, step: int) -> list[dict]:
+    meta_m = _ADD_META_RE.search(raw)
+    if not meta_m:
+        return []
+    meta = meta_m.group(1).strip()
+    skills = _SKILL_TAG_RE.findall(meta)
+    if skills:
+        hdr_m = _SKILL_HDR_RE.search(meta)
+        label = hdr_m.group(1).strip() if hdr_m else (prompt.splitlines()[0][:32] if prompt else "skill")
+        path_m = _SKILL_PATH_RE.search(meta)
+        skill_path = path_m.group(1).strip() if path_m else ""
+        body = "\n\n---\n\n".join(b.strip() for b in skills)
+        return [{
+            "ts": ts, "level": "notice", "session": sid, "step": step,
+            "tool": f"SKILL:{label}", "kind": "skill", "target": skill_path,
+            "summary": f"{len(body.splitlines()) or 1}L", "body": body,
+        }]
+    if _MENTION_BOILERPLATE not in meta:
+        return []
+    extra = _TIME_LINE_RE.sub("", meta).replace(_MENTION_BOILERPLATE, "").strip()
+    if not extra:
+        return []
+    return [{
+        "ts": ts, "level": "notice", "session": sid, "step": step,
+        "tool": "USER+META", "kind": "input", "target": "",
+        "summary": f"{len(extra.splitlines()) or 1}L", "body": extra,
+    }]
+
+
+def _parse_system_message(raw: str, ts: str, sid: str, step: int) -> list[dict]:
+    cleaned = raw.strip()
+    if len(cleaned) < 24 or cleaned.lower() == "null" or '"source": "io-preview"' in cleaned:
+        return []
+    wrap_m = _SYS_WRAP_RE.match(cleaned)
+    inner = wrap_m.group(1).strip() if wrap_m else cleaned
+    if len(inner) < 24:
+        return []
+    rule_m = _RULE_TAG_RE.search(inner)
+    if rule_m:
+        attrs = dict(_ATTR_RE.findall(rule_m.group(1)))
+        rule_name = attrs.get("rule") or attrs.get("reason") or "reminder"
+        body = rule_m.group(2).strip()
+        return [{
+            "ts": ts, "level": "warning", "session": sid, "step": step,
+            "tool": f"RULE:{rule_name}", "kind": "rule", "target": attrs.get("path") or "",
+            "summary": f"{len(body.splitlines()) or 1}L", "body": body,
+        }]
+    return [{
+        "ts": ts, "level": "info", "session": sid, "step": step,
+        "tool": "SYSTEM_INJECT", "kind": "inject", "target": "",
+        "summary": f"{len(inner.splitlines()) or 1}L", "body": inner,
+    }]
+
+
+def _parse_user_entry(obj: dict, ts: str, sid: str, step: int) -> list[dict]:
+    recs: list[dict] = []
+    raw_content = str(obj.get("content") or "")
+    text = extract_user_text(raw_content)
+    if text:
+        lines = text.splitlines()
+        recs.append({
+            "ts": ts, "level": "notice", "session": sid, "step": step,
+            "tool": "USER", "kind": "user", "target": lines[0][:140],
+            "summary": f"{len(lines)}L", "body": text,
+        })
+    recs.extend(_parse_user_injected_meta(raw_content, text, ts, sid, step))
+    return recs
+
+
+def _parse_planner_entry(obj: dict, ts: str, sid: str, step: int, include_thoughts: bool) -> list[dict]:
+    recs: list[dict] = []
+    model = str(obj.get("model") or "").strip()
+    toks = " ".join(
+        f"{lbl}={fv}" for lbl, k in (("in", "input_tokens"), ("out", "output_tokens"), ("cache", "cache_read_tokens"))
+        if (fv := fmt_tok(obj.get(k)))
+    )
+    thinking = str(obj.get("thinking") or "").strip()
+    if include_thoughts and thinking:
+        tlines = thinking.splitlines()
+        recs.append({
+            "ts": ts, "level": "debug", "session": sid, "step": step,
+            "tool": "THINK", "kind": "think", "target": tlines[0][:140],
+            "summary": toks or f"{len(tlines)}L", "body": thinking,
+        })
+    content = str(obj.get("content") or "").strip()
+    if content:
+        clines = content.splitlines()
+        summary = f"{len(clines)}L" + (f" · {toks}" if toks else "")
+        recs.append({
+            "ts": ts, "level": "notice", "session": sid, "step": step,
+            "tool": "ASSISTANT", "kind": "assistant", "target": (model or clines[0])[:140],
+            "summary": summary, "body": content,
+        })
+    for tc in obj.get("tool_calls") or []:
+        if isinstance(tc, dict):
+            tool_label, target, summary, body = _format_tool_call(tc)
+            recs.append({
+                "ts": ts, "level": "warning", "session": sid, "step": step,
+                "tool": tool_label, "kind": "call", "target": target,
+                "summary": summary, "body": body,
+            })
+    return recs
+
+
 def parse_transcript_entry(obj: dict, sid: str, *, include_thoughts: bool = True) -> list[dict]:
     if not isinstance(obj, dict):
         return []
     etype = str(obj.get("type") or "")
     ts = normalize_ts(obj.get("created_at"))
     step = int(obj["step_index"]) if isinstance(obj.get("step_index"), int) else 0
-    recs: list[dict] = []
-
     if etype == "USER_INPUT":
-        text = extract_user_text(str(obj.get("content") or ""))
-        if text:
-            lines = text.splitlines()
-            recs.append({
-                "ts": ts, "level": "notice", "session": sid, "step": step,
-                "tool": "USER", "kind": "user", "target": lines[0][:140],
-                "summary": f"{len(lines)}L", "body": text,
-            })
-        return recs
-
+        return _parse_user_entry(obj, ts, sid, step)
+    if etype == "SYSTEM_MESSAGE":
+        return _parse_system_message(str(obj.get("content") or ""), ts, sid, step)
     if etype == "PLANNER_RESPONSE":
-        model = str(obj.get("model") or "").strip()
-        toks = " ".join(
-            f"{lbl}={fv}" for lbl, k in (("in", "input_tokens"), ("out", "output_tokens"), ("cache", "cache_read_tokens"))
-            if (fv := fmt_tok(obj.get(k)))
-        )
-        thinking = str(obj.get("thinking") or "").strip()
-        if include_thoughts and thinking:
-            tlines = thinking.splitlines()
-            recs.append({
-                "ts": ts, "level": "debug", "session": sid, "step": step,
-                "tool": "THINK", "kind": "think", "target": tlines[0][:140],
-                "summary": toks or f"{len(tlines)}L", "body": thinking,
-            })
-        content = str(obj.get("content") or "").strip()
-        if content:
-            clines = content.splitlines()
-            summary = f"{len(clines)}L" + (f" · {toks}" if toks else "")
-            recs.append({
-                "ts": ts, "level": "notice", "session": sid, "step": step,
-                "tool": "ASSISTANT", "kind": "assistant", "target": (model or clines[0])[:140],
-                "summary": summary, "body": content,
-            })
-        for tc in obj.get("tool_calls") or []:
-            if isinstance(tc, dict):
-                tool_label, target, summary, body = _format_tool_call(tc)
-                recs.append({
-                    "ts": ts, "level": "warning", "session": sid, "step": step,
-                    "tool": tool_label, "kind": "call", "target": target,
-                    "summary": summary, "body": body,
-                })
-        return recs
-
+        return _parse_planner_entry(obj, ts, sid, step, include_thoughts)
     if etype == "GENERIC" and (obj.get("status") == "ERROR" or obj.get("error")):
         err_text = str(obj.get("error") or obj.get("content") or "").strip()
         if err_text:
             elines = err_text.splitlines()
-            recs.append({
+            return [{
                 "ts": ts, "level": "error", "session": sid, "step": step,
                 "tool": "TOOL_ERR", "kind": "error", "target": elines[0][:140],
                 "summary": f"ERROR {len(elines)}L", "body": "\n".join(elines[:60]),
-            })
-    return recs
+            }]
+    return []
 
 
 def render_ansi_record(rec: dict) -> str:
@@ -356,6 +436,7 @@ def _decode_chunk_records(
     include_thoughts: bool,
     wrap_width: int = DEFAULT_WRAP_WIDTH,
     wrap_kinds: Iterable[str] = DEFAULT_WRAP_KINDS,
+    on_record: Callable[[dict], None] | None = None,
 ) -> tuple[list[str], list[str], int]:
     jsonl_lines, ansi_blocks = [], []
     for line in chunk.decode("utf-8", errors="replace").splitlines():
@@ -369,6 +450,8 @@ def _decode_chunk_records(
         if isinstance(step, int) and step <= last_step:
             continue
         for rec in parse_transcript_entry(obj, sid, include_thoughts=include_thoughts):
+            if on_record is not None:
+                on_record(rec)
             rec = apply_wrap_to_record(rec, wrap_width=wrap_width, wrap_kinds=wrap_kinds)
             jsonl_lines.append(json.dumps(rec, ensure_ascii=False) + "\n")
             ansi_blocks.append(render_ansi_record(rec))
@@ -387,6 +470,7 @@ def sync_session_transcript(
     include_thoughts: bool = True,
     wrap_width: int | None = None,
     wrap_kinds: Iterable[str] | None = None,
+    on_record: Callable[[dict], None] | None = None,
 ) -> int:
     tx_path, full_id = transcript_path, conv_id
     if tx_path is None:
@@ -421,7 +505,7 @@ def sync_session_transcript(
                 return 0
             chunk = raw[: last_nl + 1]
             jsonl_lines, ansi_blocks, last_step = _decode_chunk_records(
-                chunk, sid, last_step, include_thoughts, eff_width, eff_kinds
+                chunk, sid, last_step, include_thoughts, eff_width, eff_kinds, on_record=on_record
             )
             if jsonl_lines:
                 payload = "".join(jsonl_lines)

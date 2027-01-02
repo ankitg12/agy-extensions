@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import sys
@@ -22,7 +24,11 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from viewer_render import _viewer_theme_is_dark  # noqa: E402
+from viewer_render import (  # noqa: E402
+    _theme_slug,
+    _viewer_theme_is_dark,
+    atomic_write_text,
+)
 
 EXT_LEXER = {
     ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "jsx",
@@ -198,6 +204,71 @@ def _parse_lines(lines: list[str], include_thoughts: bool) -> list[dict]:
     return out
 
 
+def _render_records_ansi(
+    records: list[dict],
+    *,
+    fold_lines: dict[str, int] | None = None,
+    word_wrap: bool = True,
+    width: int = 120,
+) -> str:
+    buf = io.StringIO()
+    con = Console(file=buf, width=width, force_terminal=True, color_system="truecolor", highlight=False)
+    for rec in records:
+        render_record(con, rec, fold_lines=fold_lines, word_wrap=word_wrap)
+    return buf.getvalue()
+
+
+def _emit_records(
+    records: list[dict],
+    *,
+    con: Console,
+    active_stream: Path | None,
+    conv_id: str,
+    fold_lines: dict[str, int] | None,
+    word_wrap: bool,
+    replace_stream: bool = False,
+    show_images: bool = False,
+) -> None:
+    if active_stream is not None:
+        ansi = _render_records_ansi(records, fold_lines=fold_lines, word_wrap=word_wrap)
+        if replace_stream:
+            atomic_write_text(active_stream, ansi)
+        elif ansi:
+            with active_stream.open("a", encoding="utf-8") as fh:
+                fh.write(ansi)
+    else:
+        if replace_stream:
+            con.clear()
+        for rec in records:
+            render_record(con, rec, fold_lines=fold_lines, word_wrap=word_wrap)
+    if show_images:
+        with contextlib.suppress(Exception):
+            import viewer_wezterm
+
+            for rec in records:
+                viewer_wezterm.maybe_open_image_sidecar(str(rec.get("target") or ""), conv_id)
+
+
+def _read_appended_records(jsonl_path: Path, offset: int, include_thoughts: bool) -> tuple[int, list[dict]]:
+    try:
+        size = jsonl_path.stat().st_size
+    except OSError:
+        return offset, []
+    if size < offset:
+        offset = 0
+    if size == offset:
+        return offset, []
+    with jsonl_path.open("rb") as f:
+        f.seek(offset)
+        chunk = f.read()
+    nl = chunk.rfind(b"\n")
+    if nl < 0:
+        return offset, []
+    new_offset = offset + nl + 1
+    recs = _parse_lines(chunk[: nl + 1].decode("utf-8", errors="replace").splitlines(), include_thoughts)
+    return new_offset, recs
+
+
 def follow_jsonl(
     jsonl_path: Path,
     *,
@@ -208,8 +279,9 @@ def follow_jsonl(
     poll_s: float = 0.15,
     once: bool = False,
     console: Console | None = None,
+    active_stream: Path | None = None,
 ) -> int:
-    """Render last initial_events from jsonl_path, then live-follow newly appended JSONL lines."""
+    """Render last initial_events from jsonl_path, then live-follow with zero-flicker theme reload."""
     con = console or Console(highlight=False)
     jsonl_path.touch(exist_ok=True)
     raw = jsonl_path.read_bytes()
@@ -217,32 +289,54 @@ def follow_jsonl(
     offset = last_nl + 1 if last_nl >= 0 else 0
     recs = _parse_lines(raw[:offset].decode("utf-8", errors="replace").splitlines(), include_thoughts)
     shown = recs[-initial_events:] if initial_events > 0 else recs
-    for rec in shown:
-        render_record(con, rec, fold_lines=fold_lines, word_wrap=word_wrap)
+    conv_id = jsonl_path.stem
+    theme_slug = _theme_slug()
+    _emit_records(
+        shown,
+        con=con,
+        active_stream=active_stream,
+        conv_id=conv_id,
+        fold_lines=fold_lines,
+        word_wrap=word_wrap,
+        replace_stream=active_stream is not None,
+        show_images=not once,
+    )
     count = len(shown)
     if once:
         return count
 
+    history = list(shown)
+    max_history = max(initial_events, 60)
     try:
         while True:
             time.sleep(max(0.05, poll_s))
-            try:
-                size = jsonl_path.stat().st_size
-            except OSError:
+            cur_theme = _theme_slug()
+            if cur_theme != theme_slug:
+                theme_slug = cur_theme
+                _emit_records(
+                    history,
+                    con=con,
+                    active_stream=active_stream,
+                    conv_id=conv_id,
+                    fold_lines=fold_lines,
+                    word_wrap=word_wrap,
+                    replace_stream=True,
+                )
+            offset, new_recs = _read_appended_records(jsonl_path, offset, include_thoughts)
+            if not new_recs:
                 continue
-            if size < offset:
-                offset = 0
-            if size == offset:
-                continue
-            with jsonl_path.open("rb") as f:
-                f.seek(offset)
-                chunk = f.read()
-            nl = chunk.rfind(b"\n")
-            if nl < 0:
-                continue
-            offset += nl + 1
-            for rec in _parse_lines(chunk[: nl + 1].decode("utf-8", errors="replace").splitlines(), include_thoughts):
-                render_record(con, rec, fold_lines=fold_lines, word_wrap=word_wrap)
-                count += 1
+            history.extend(new_recs)
+            if len(history) > max_history:
+                history = history[-max_history:]
+            _emit_records(
+                new_recs,
+                con=con,
+                active_stream=active_stream,
+                conv_id=conv_id,
+                fold_lines=fold_lines,
+                word_wrap=word_wrap,
+                show_images=True,
+            )
+            count += len(new_recs)
     except KeyboardInterrupt:
         return count

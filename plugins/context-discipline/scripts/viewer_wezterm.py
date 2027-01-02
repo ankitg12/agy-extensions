@@ -27,6 +27,8 @@ from viewer_render import (  # noqa: E402
     _hook,
     _safe_conv,
     active_stream_path_for_list,
+    atomic_write_text,
+    extract_image_path,
     sync_stream_file,
 )
 
@@ -567,10 +569,32 @@ def _close_image_pane(
 
 
 def _write_image_pointer(image_state_path: Path, image_path: Path) -> None:
-    image_state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = image_state_path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(f"{image_path}\n", encoding="utf-8")
-    os.replace(tmp, image_state_path)
+    atomic_write_text(image_state_path, f"{image_path}\n")
+
+
+def maybe_open_image_sidecar(
+    text: str,
+    conv_id: str,
+    *,
+    origin_pane: str | None = None,
+    anchor_pane_id: int | None = None,
+    state_dir: Path = STATE_DIR,
+) -> int | None:
+    """Open/update the native `wezterm imgcat` sidecar if *text* references a local image."""
+    cur_pane = os.environ.get("WEZTERM_PANE")
+    if not cur_pane or os.environ.get("AGY_NO_WEZTERM_POPUP"):
+        return None
+    img = extract_image_path(text)
+    if img is None:
+        return None
+    anchor = anchor_pane_id if anchor_pane_id is not None else (int(cur_pane) if cur_pane.isdigit() else None)
+    return ensure_image_pane(
+        img,
+        conv_id,
+        origin_pane=origin_pane or cur_pane,
+        anchor_pane_id=anchor,
+        state_dir=state_dir,
+    )
 
 
 def ensure_image_pane(
@@ -580,6 +604,7 @@ def ensure_image_pane(
     origin_pane: str | None = None,
     state_dir: Path = STATE_DIR,
     script_path: str | None = None,
+    anchor_pane_id: int | None = None,
 ) -> int | None:
     """Open (or update in place) a native WezTerm `imgcat` pane below the IO viewer."""
     origin_id = _resolve_origin_pane(origin_pane)
@@ -602,7 +627,11 @@ def ensure_image_pane(
     if existing_img_id is not None and existing_img_id != origin_id:
         return existing_img_id
 
-    viewer_pane_id = _read_live_pane_id(state_dir / f"{key}.pane", live_ids)
+    viewer_pane_id = (
+        anchor_pane_id
+        if anchor_pane_id is not None and anchor_pane_id in live_ids
+        else _read_live_pane_id(state_dir / f"{key}.pane", live_ids)
+    )
     anchor_id = viewer_pane_id if (viewer_pane_id is not None and viewer_pane_id != origin_id) else origin_id
     split_flags = ["--bottom", "--percent", "35"] if anchor_id != origin_id else ["--right", "--percent", "45"]
     watch_script = script_path or str(Path(__file__).resolve().with_name("agy_viewer.py"))

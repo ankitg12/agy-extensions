@@ -85,6 +85,7 @@ def load_config() -> dict:
         "wezterm_popup_edits": False,
         "wezterm_popup_reads": False,
         "wezterm_popup_cmds": False,
+        "wezterm_popup_inputs": True,
         "skip_tools": [],
     }
     try:
@@ -107,6 +108,7 @@ def load_config() -> dict:
             "wezterm_popup_edits": bool(cfg.get("wezterm_popup_edits", defaults["wezterm_popup_edits"])),
             "wezterm_popup_reads": bool(cfg.get("wezterm_popup_reads", defaults["wezterm_popup_reads"])),
             "wezterm_popup_cmds": bool(cfg.get("wezterm_popup_cmds", defaults["wezterm_popup_cmds"])),
+            "wezterm_popup_inputs": bool(cfg.get("wezterm_popup_inputs", defaults["wezterm_popup_inputs"])),
             "skip_tools": list(cfg.get("skip_tools", defaults["skip_tools"])),
         }
     except Exception:
@@ -495,18 +497,32 @@ def append_stream(entry: dict, cfg: dict, conv_id: str = "") -> None:
             pass
 
 
-def _sync_transcript_best_effort(conv_id: str, cfg: dict) -> None:
+def _sync_transcript_best_effort(
+    conv_id: str,
+    cfg: dict,
+    *,
+    notify_inputs: bool = False,
+    transcript_path: str | None = None,
+) -> None:
     if not conv_id:
         return
     try:
-        hook_dir = str(Path(__file__).resolve().parent)
-        if hook_dir not in sys.path:
-            sys.path.insert(0, hook_dir)
-        import transcript_sync
-
+        transcript_sync = _load_hook_module("transcript_sync")
         jdir = Path(os.path.expanduser(cfg.get("jsonl_dir") or str(JSONL_DIR_PATH)))
         slog = Path(os.path.expanduser(cfg.get("stream_log") or str(STREAM_LOG_PATH)))
-        transcript_sync.sync_session_transcript(conv_id, jsonl_dir=jdir, stream_log=slog)
+        tx = Path(transcript_path) if isinstance(transcript_path, str) and transcript_path else None
+        on_rec = (
+            (lambda rec: _maybe_notify_viewer(rec, conv_id, cfg))
+            if notify_inputs and cfg.get("wezterm_popup_inputs", True)
+            else None
+        )
+        transcript_sync.sync_session_transcript(
+            conv_id,
+            jsonl_dir=jdir,
+            stream_log=slog,
+            transcript_path=tx,
+            on_record=on_rec,
+        )
     except Exception:
         pass
 
@@ -617,6 +633,11 @@ def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
         "read": ("wezterm_popup_reads", False),
         "image": ("wezterm_popup_reads", True),
         "cmd": ("wezterm_popup_cmds", False),
+        "user": ("wezterm_popup_inputs", True),
+        "input": ("wezterm_popup_inputs", True),
+        "skill": ("wezterm_popup_inputs", True),
+        "rule": ("wezterm_popup_inputs", True),
+        "inject": ("wezterm_popup_inputs", True),
     }
     flag = popup_flags.get(kind)
     if not flag or not cfg.get(flag[0], flag[1]):
@@ -648,7 +669,12 @@ def _handle_post_tool_use(
     )
     if record is None:
         return
-    _sync_transcript_best_effort(conv_id, cfg)
+    _sync_transcript_best_effort(
+        conv_id,
+        cfg,
+        notify_inputs=not is_subagent,
+        transcript_path=payload.get("transcriptPath"),
+    )
     append_stream(record, cfg, conv_id)
     jsonl_rec = append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
     if not is_subagent:
@@ -657,8 +683,21 @@ def _handle_post_tool_use(
         f.write(json.dumps(record) + "\n")
 
 
-def _drain_queue_response(event: str, conv_id: str, qpath: Path, cfg: dict) -> dict:
-    _sync_transcript_best_effort(conv_id, cfg)
+def _drain_queue_response(
+    event: str,
+    conv_id: str,
+    qpath: Path,
+    cfg: dict,
+    *,
+    notify_inputs: bool = False,
+    transcript_path: str | None = None,
+) -> dict:
+    _sync_transcript_best_effort(
+        conv_id,
+        cfg,
+        notify_inputs=notify_inputs,
+        transcript_path=transcript_path,
+    )
     if event == "Stop" or not qpath.exists():
         return {}
     draining = qpath.with_suffix(f".{os.getpid()}.drain")
@@ -696,13 +735,15 @@ def _drain_queue_response(event: str, conv_id: str, qpath: Path, cfg: dict) -> d
     }
 
 
-def _load_viewer_module():
+def _load_hook_module(module_name: str):
     hook_dir = str(Path(__file__).resolve().parent)
     if hook_dir not in sys.path:
         sys.path.insert(0, hook_dir)
-    import agy_viewer
+    return __import__(module_name)
 
-    return agy_viewer
+
+def _load_viewer_module():
+    return _load_hook_module("agy_viewer")
 
 
 def _is_subagent(payload: dict) -> bool:
@@ -771,7 +812,18 @@ def main() -> None:
         return
 
     if event in ("PreInvocation", "PostInvocation", "Stop"):
-        print(json.dumps(_drain_queue_response(event, conv_id, qpath, cfg)))
+        print(
+            json.dumps(
+                _drain_queue_response(
+                    event,
+                    conv_id,
+                    qpath,
+                    cfg,
+                    notify_inputs=(event == "PreInvocation" and not is_sub),
+                    transcript_path=payload.get("transcriptPath"),
+                )
+            )
+        )
         return
 
     print(json.dumps({}))
