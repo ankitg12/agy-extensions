@@ -125,6 +125,7 @@ from viewer_wezterm import (  # noqa: E402, F401
     ensure_session_viewer,
     find_live_viewer_pane,
     flip_viewer_side,
+    flip_viewer_target,
     is_subagent_payload,
     jump_viewer_to_line,
     reopen_viewer,
@@ -674,6 +675,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--refresh", action="store_true", help="With --reopen, close any open viewer and respawn with current theme/side.")
     parser.add_argument("--only-if-open", action="store_true", help="With --reopen, no-op unless a viewer pane is already open.")
     parser.add_argument("--flip-side", action="store_true", help="With --reopen, flip viewer.side (left<->right) in agy-guard.json and reopen.")
+    parser.add_argument("--flip-target", action="store_true", help="With --reopen, toggle viewer.target (pane<->window) in agy-guard.json and move viewer.")
     parser.add_argument("--close", action="store_true", help="Close any live viewer split owned by --origin-pane.")
     parser.add_argument("--keep-conv", default="", help="With --close, keep the viewer open if it already shows this conversation ID.")
     parser.add_argument("--notify", type=Path, help="Append a spilled .md file and open/reuse the viewer pane.")
@@ -696,7 +698,7 @@ def _dispatch_pane_lifecycle(args: argparse.Namespace) -> int | None:
         close_viewer(origin_arg, keep_conv_key=keep_key)
         return 0
     if args.reopen:
-        if args.conv and not (args.refresh or args.only_if_open or args.flip_side):
+        if args.conv and not (args.refresh or args.only_if_open or args.flip_side or args.flip_target):
             pane = ensure_session_viewer(args.conv, origin_arg)
             return 0 if pane is not None else 1
         pane = reopen_viewer(
@@ -704,6 +706,7 @@ def _dispatch_pane_lifecycle(args: argparse.Namespace) -> int | None:
             refresh=args.refresh,
             only_if_open=args.only_if_open,
             flip_side=args.flip_side,
+            flip_target=args.flip_target,
         )
         return 0 if pane is not None or args.only_if_open else 1
     return None

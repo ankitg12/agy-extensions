@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -122,8 +123,7 @@ def _viewer_side() -> str:
     return val if val in VALID_VIEWER_SIDES else DEFAULT_VIEWER_SIDE
 
 
-def flip_viewer_side() -> str:
-    """Flip `viewer.side` (`left` <-> `right`) in agy-guard.json and return the new side."""
+def _update_viewer_cfg(key: str, compute_next: Callable[[str], str], default: str) -> str:
     cfg_path = _guard_config_path()
     data: dict[str, Any] = {}
     with contextlib.suppress(OSError, json.JSONDecodeError):
@@ -134,14 +134,28 @@ def flip_viewer_side() -> str:
     if not isinstance(viewer_cfg, dict):
         viewer_cfg = {}
         data["viewer"] = viewer_cfg
-    current = str(viewer_cfg.get("side", DEFAULT_VIEWER_SIDE)).strip().lower()
-    new_side = "left" if current != "left" else "right"
-    viewer_cfg["side"] = new_side
+    current = str(viewer_cfg.get(key, default)).strip().lower()
+    updated = compute_next(current)
+    viewer_cfg[key] = updated
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfg_path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cfg_path)
-    return new_side
+    return updated
+
+
+def flip_viewer_side() -> str:
+    """Flip `viewer.side` (`left` <-> `right`) in agy-guard.json and return the new side."""
+    return _update_viewer_cfg("side", lambda cur: "left" if cur != "left" else "right", DEFAULT_VIEWER_SIDE)
+
+
+def flip_viewer_target() -> str:
+    """Flip `viewer.target` (`pane` <-> `window`) in agy-guard.json and return the new target."""
+    return _update_viewer_cfg(
+        "target",
+        lambda cur: "pane" if _resolve_viewer_target(cur) == "window" else "window",
+        DEFAULT_VIEWER_TARGET,
+    )
 
 
 def choose_split_args(cols: int | None, side: str = DEFAULT_VIEWER_SIDE) -> list[str]:
@@ -742,6 +756,7 @@ def reopen_viewer(
     refresh: bool = False,
     only_if_open: bool = False,
     flip_side: bool = False,
+    flip_target: bool = False,
 ) -> int | None:
     origin_id = _resolve_origin_pane(origin_pane)
     if origin_id is None:
@@ -750,7 +765,8 @@ def reopen_viewer(
     if not wez_bin:
         return None
     new_side = flip_viewer_side() if flip_side else None
-    if flip_side:
+    new_target = flip_viewer_target() if flip_target else target
+    if flip_side or flip_target:
         refresh = True
     key = _resolve_reopen_key(origin_id, state_dir, io_dir)
     if not key:
@@ -761,7 +777,7 @@ def reopen_viewer(
             origin_id,
             key,
             state_dir,
-            target,
+            new_target,
             refresh=refresh,
             only_if_open=only_if_open,
             side=new_side,
