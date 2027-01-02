@@ -25,20 +25,6 @@
           }
         ]
       }
-    ],
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "./scripts/io-preview.py",
-        "timeout": 5
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "./scripts/io-preview.py",
-        "timeout": 5
-      }
     ]
   }
 }

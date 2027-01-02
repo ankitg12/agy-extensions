@@ -28,15 +28,6 @@ BINARY_EXTS = {
     ".pdf", ".mp3", ".wav", ".ogg", ".m4a", ".mp4", ".webm", ".mov",
 }
 
-EXT_LANG = {
-    ".py": "python", ".ts": "ts", ".tsx": "tsx", ".js": "js", ".jsx": "jsx",
-    ".sh": "bash", ".bash": "bash", ".zsh": "zsh", ".json": "json",
-    ".yml": "yaml", ".yaml": "yaml", ".toml": "toml", ".md": "markdown",
-    ".go": "go", ".rs": "rust", ".c": "c", ".h": "c", ".cpp": "cpp",
-    ".hpp": "cpp", ".typ": "typst", ".html": "html", ".css": "css",
-    ".sql": "sql", ".ps1": "powershell",
-}
-
 RESET = "\033[0m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -49,10 +40,6 @@ MAGENTA = "\033[35m"
 
 def safe_id(conv_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", conv_id or "default")
-
-
-def queue_path(conv_id: str) -> Path:
-    return Path(f"/tmp/agy-io-preview-{safe_id(conv_id)}.jsonl")
 
 
 def to_int(value):
@@ -122,12 +109,6 @@ def short_path(raw_path: str) -> str:
     if raw_path.startswith(home + os.sep):
         return "~" + raw_path[len(home):]
     return raw_path
-
-
-def pick_fence(content: str) -> str:
-    runs = re.findall(r"`{3,}", content)
-    longest = max((len(r) for r in runs), default=2)
-    return "`" * max(3, longest + 1)
 
 
 def stringify_result(val) -> str:
@@ -527,71 +508,6 @@ def _sync_transcript_best_effort(
         pass
 
 
-def _render_md_write(entry: dict, cfg: dict, path: str, lang: str) -> str:
-    content = str(entry.get("content", ""))
-    verb = "Appended" if entry.get("append") else ("Overwrote" if entry.get("overwrite") else "Created")
-    lines = content.splitlines()
-    cap = cfg["max_write_lines"]
-    truncated = cap > 0 and len(lines) > cap
-    shown = "\n".join(lines[:cap]) if truncated else content.rstrip("\n")
-    fence = pick_fence(shown)
-    body = f"**{verb}** `{short_path(path)}` ({len(lines)} line{'s' if len(lines) != 1 else ''})\n{fence}{lang}\n{shown}\n{fence}"
-    return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
-
-
-def render_md_entry(entry: dict, cfg: dict) -> str:
-    kind = entry.get("kind")
-    path = str(entry.get("path", ""))
-    lang = EXT_LANG.get(Path(path).suffix.lower(), "")
-
-    if kind == "image":
-        return f"**Image** `{short_path(path)}` ({_image_summary(entry, path)})"
-
-    if kind == "read":
-        content = str(entry.get("content", ""))
-        start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
-        lines = content.splitlines()
-        cap = cfg["max_read_lines"]
-        truncated = cap > 0 and len(lines) > cap
-        shown = "\n".join(lines[:cap]) if truncated else content
-        fence = pick_fence(shown)
-        span = f"L{start}–L{end} of {total}" if end >= start and total > 0 else f"empty ({total} lines)"
-        body = f"**Read** `{short_path(path)}` ({span})\n{fence}{lang}\n{shown}\n{fence}"
-        return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
-
-    if kind == "edit":
-        pairs = entry.get("edits") or []
-        diff_lines = []
-        for pair in pairs:
-            diff_lines.extend(f"- {line}" for line in str(pair.get("target", "")).splitlines())
-            diff_lines.extend(f"+ {line}" for line in str(pair.get("replacement", "")).splitlines())
-        cap = cfg["max_write_lines"]
-        truncated = cap > 0 and len(diff_lines) > cap
-        shown = "\n".join(diff_lines[:cap] if truncated else diff_lines)
-        fence = pick_fence(shown)
-        body = f"**Edited** `{short_path(path)}` ({len(pairs)} hunk{'s' if len(pairs) != 1 else ''})\n{fence}diff\n{shown}\n{fence}"
-        return body + (f"\n*… (+{len(diff_lines) - cap} more lines)*" if truncated else "")
-
-    if kind == "write":
-        return _render_md_write(entry, cfg, path, lang)
-
-    if kind == "tool" and entry.get("tool") == "search_web":
-        raw_out = str(entry.get("output", "")).strip()
-        args = entry.get("args") or {}
-        query = str(args.get("query") or "")
-        hdr = f"**WebSearch** `{query}`" if query else "**WebSearch**"
-        return f"{hdr}\n\n{raw_out}" if raw_out else hdr
-
-    output_lines = str(entry.get("output", "")).splitlines()
-    cap = cfg["max_tool_lines"]
-    truncated = cap > 0 and len(output_lines) > cap
-    shown = "\n".join(output_lines[:cap] if truncated else output_lines)
-    fence = pick_fence(shown)
-    title = f"**Command** `{entry.get('command', '')}`" if kind == "cmd" else f"**Tool** `{entry.get('tool', '')}`"
-    body = f"{title}\n{fence}\n{shown}\n{fence}"
-    return body + (f"\n*… (+{len(output_lines) - cap} more lines)*" if truncated else "")
-
-
 def _record_for_tool_call(
     name: str, args: dict, result: object, error: object, cfg: dict
 ) -> dict | None:
@@ -654,7 +570,7 @@ def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
 
 
 def _handle_post_tool_use(
-    payload: dict, conv_id: str, qpath: Path, cfg: dict, *, is_subagent: bool = False
+    payload: dict, conv_id: str, cfg: dict, *, is_subagent: bool = False
 ) -> None:
     tool_call = payload.get("toolCall") or {}
     name = str(tool_call.get("name") or "")
@@ -679,60 +595,6 @@ def _handle_post_tool_use(
     jsonl_rec = append_jsonl(record, cfg, conv_id, payload.get("stepIdx"), name)
     if not is_subagent:
         _maybe_notify_viewer(jsonl_rec, conv_id, cfg)
-    with contextlib.suppress(Exception), qpath.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
-
-
-def _drain_queue_response(
-    event: str,
-    conv_id: str,
-    qpath: Path,
-    cfg: dict,
-    *,
-    notify_inputs: bool = False,
-    transcript_path: str | None = None,
-) -> dict:
-    _sync_transcript_best_effort(
-        conv_id,
-        cfg,
-        notify_inputs=notify_inputs,
-        transcript_path=transcript_path,
-    )
-    if event == "Stop" or not qpath.exists():
-        return {}
-    draining = qpath.with_suffix(f".{os.getpid()}.drain")
-    try:
-        os.replace(qpath, draining)
-    except Exception:
-        return {}
-
-    entries = []
-    try:
-        for line in draining.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                with contextlib.suppress(Exception):
-                    entries.append(json.loads(line))
-    finally:
-        with contextlib.suppress(Exception):
-            draining.unlink()
-
-    if not entries:
-        return {}
-
-    rendered = "\n\n".join(render_md_entry(e, cfg) for e in entries)
-    return {
-        "injectSteps": [
-            {
-                "systemMessage": {
-                    "systemMessage": "",
-                    "metadata": {
-                        "source": "io-preview",
-                        "user_markdown": rendered,
-                    },
-                }
-            }
-        ]
-    }
 
 
 def _load_hook_module(module_name: str):
@@ -786,13 +648,10 @@ def main() -> None:
 
     event = payload.get("hookEventName", "")
     conv_id = payload.get("conversationId", "")
-    qpath = queue_path(conv_id)
     is_sub = _is_subagent(payload)
 
     cfg = load_config()
     if event == "SessionStart":
-        with contextlib.suppress(FileNotFoundError):
-            qpath.unlink()
         if cfg["enabled"] and not is_sub:
             write_pane_conv_pointer(conv_id, cfg)
             _sync_session_viewer(conv_id, cfg)
@@ -807,23 +666,18 @@ def main() -> None:
         write_pane_conv_pointer(conv_id, cfg)
 
     if event == "PostToolUse":
-        _handle_post_tool_use(payload, conv_id, qpath, cfg, is_subagent=is_sub)
+        _handle_post_tool_use(payload, conv_id, cfg, is_subagent=is_sub)
         print(json.dumps({}))
         return
 
-    if event in ("PreInvocation", "PostInvocation", "Stop"):
-        print(
-            json.dumps(
-                _drain_queue_response(
-                    event,
-                    conv_id,
-                    qpath,
-                    cfg,
-                    notify_inputs=(event == "PreInvocation" and not is_sub),
-                    transcript_path=payload.get("transcriptPath"),
-                )
-            )
+    if event == "PreInvocation":
+        _sync_transcript_best_effort(
+            conv_id,
+            cfg,
+            notify_inputs=not is_sub,
+            transcript_path=payload.get("transcriptPath"),
         )
+        print(json.dumps({}))
         return
 
     print(json.dumps({}))

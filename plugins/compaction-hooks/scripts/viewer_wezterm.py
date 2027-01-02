@@ -169,6 +169,33 @@ def choose_split_args(cols: int | None, side: str = DEFAULT_VIEWER_SIDE) -> list
     return ["--bottom", "--percent", "40"]
 
 
+def build_spawn_cmd(
+    wez_bin: str,
+    origin_id: int,
+    origin_cols: int | None,
+    command: list[str],
+    *,
+    target: str | None = None,
+    side: str | None = None,
+) -> list[str]:
+    """Build a WezTerm CLI spawn/split command honoring viewer.target (`pane`/`tab`/`window`/`auto`)."""
+    resolved = _resolve_viewer_target(target)
+    if resolved == "pane":
+        return [
+            wez_bin,
+            "cli",
+            "split-pane",
+            "--pane-id",
+            str(origin_id),
+            *choose_split_args(origin_cols, side or _viewer_side()),
+            "--",
+            *command,
+        ]
+    if resolved == "tab":
+        return [wez_bin, "cli", "spawn", "--pane-id", str(origin_id), "--", *command]
+    return [wez_bin, "cli", "spawn", "--new-window", "--", *command]
+
+
 def _build_viewer_cmd(
     wez_bin: str,
     origin_id: int,
@@ -191,35 +218,7 @@ def _build_viewer_cmd(
             "--origin-pane",
             str(origin_id),
         ]
-    if target == "pane":
-        return [
-            wez_bin,
-            "cli",
-            "split-pane",
-            "--pane-id",
-            str(origin_id),
-            *choose_split_args(origin_cols, side or _viewer_side()),
-            "--",
-            *viewer_argv,
-        ]
-    if target == "tab":
-        return [
-            wez_bin,
-            "cli",
-            "spawn",
-            "--pane-id",
-            str(origin_id),
-            "--",
-            *viewer_argv,
-        ]
-    return [
-        wez_bin,
-        "cli",
-        "spawn",
-        "--new-window",
-        "--",
-        *viewer_argv,
-    ]
+    return build_spawn_cmd(wez_bin, origin_id, origin_cols, viewer_argv, target=target, side=side)
 
 
 def _read_live_pane_id(state_path: Path, live_ids: set[int]) -> int | None:
