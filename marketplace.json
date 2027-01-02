@@ -8,55 +8,55 @@
     {
       "name": "compaction-hooks",
       "description": "Post-compaction recovery for Antigravity CLI: re-arms once-per-session hook latches, spills untruncated CHECKPOINT summaries to a WezTerm viewer pane, and provides statusline token telemetry.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": {
-        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/compaction-hooks-0.1.0.zip",
-        "sha256": "b02a6af4c4e5758437eff8a46cadac277b82fcb487fd94c624ac202bed82fa42"
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.1/compaction-hooks-0.1.1.zip",
+        "sha256": "91173a99521a428f4c186b81ebdd0825fa8efbc49dd106fb150e26d63981c0f5"
       }
     },
     {
       "name": "context-discipline",
       "description": "Token-conscious guardrails for Antigravity CLI: read-size clamping, tool output clamping, lean-reads + mdq rule, and /reuse hard freeze.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": {
-        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/context-discipline-0.1.0.zip",
-        "sha256": "f553bb97c89a690681493733be501e447d7cde15483bb68ee8184aae5bd96365"
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.1/context-discipline-0.1.1.zip",
+        "sha256": "e02f98784643eabfd6c49b69de1582234d3ee01590e8a68f006612f23f143ecb"
       }
     },
     {
       "name": "io-viewer",
       "description": "Live tool/file I/O preview stream and WezTerm viewer pane for Antigravity CLI sessions.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": {
-        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/io-viewer-0.1.0.zip",
-        "sha256": "aaef6fc4d85586c7d271a25fb285a8c259d7b66270f99797176606a0611c9729"
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.1/io-viewer-0.1.1.zip",
+        "sha256": "9e54c2d5404f0c139484cf5fa331a6237335a82f20d04f03bd70cc3aaf01a4b2"
       }
     },
     {
       "name": "session-reminder",
       "description": "Config-driven periodic PostInvocation reminders for Antigravity CLI (defaults to a 10-minute Logseq journal checkpoint).",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": {
-        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/session-reminder-0.1.0.zip",
-        "sha256": "443b2bc2ef31ae6ad6e400ae44d652c6ddee37de892b3b949f754f24ec39becd"
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.1/session-reminder-0.1.1.zip",
+        "sha256": "47615f78e984fc515c66c5abe0830c29cfe15d6afc7abb608da7af83ab4e09e9"
       }
     },
     {
       "name": "ttsr-rules",
       "description": "Time-Traveling Stream Rules (TTSR) enforcement for Antigravity CLI, sharing ~/.omp/agent/rules/*.md across OMP and agy, plus the /omfg rule-creation skill.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": {
-        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/ttsr-rules-0.1.0.zip",
-        "sha256": "2c81ab7bcbcfe64cdf7f6c36261015d09c4a2098f590ec4963918a8dec3afb4f"
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.1/ttsr-rules-0.1.1.zip",
+        "sha256": "9a00e73baf51ea4271b9a51ffe31873adf736d1b1b5b6eb366624b299ac0305c"
       }
     },
     {
       "name": "ux-ergonomics",
       "description": "Interactive multi-select choice enforcement, quick continue shortcuts, magic keywords, and the /deep prompt refinement skill for Antigravity CLI.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": {
-        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.0/ux-ergonomics-0.1.0.zip",
-        "sha256": "1fbcb22fce52ac3297b953981201f8fe7f224f178ee9cacbde05268cc3a9dabf"
+        "url": "https://github.com/ankitg12/agy-extensions/releases/download/v0.1.1/ux-ergonomics-0.1.1.zip",
+        "sha256": "3e65f9a52690cbeaf22ec44f630efc14d05182e62742684a95d6208941439648"
       }
     }
   ]

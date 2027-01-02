@@ -38,6 +38,10 @@ def _zip_plugin(plugin_dir: Path, out_zip: Path) -> str:
 
 
 def build_release(tag: str, repo: str, out_dir: Path = DIST_DIR) -> dict:
+    expected_version = tag.lstrip("v")
+    if out_dir.is_dir():
+        for stale in out_dir.glob("*.zip"):
+            stale.unlink()
     entries: list[dict] = []
     for plugin_dir in sorted(PLUGINS_DIR.iterdir()):
         manifest_path = plugin_dir / "plugin.json"
@@ -45,7 +49,11 @@ def build_release(tag: str, repo: str, out_dir: Path = DIST_DIR) -> dict:
             continue
         meta = json.loads(manifest_path.read_text(encoding="utf-8"))
         name = meta["name"]
-        version = meta.get("version", tag.lstrip("v"))
+        version = meta.get("version", expected_version)
+        if version != expected_version:
+            raise SystemExit(
+                f"{manifest_path}: version {version!r} does not match --tag {tag!r} (expected {expected_version!r})"
+            )
         zip_name = f"{name}-{version}.zip"
         sha256 = _zip_plugin(plugin_dir, out_dir / zip_name)
         entries.append(

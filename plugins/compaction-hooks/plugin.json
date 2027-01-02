@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "compaction-hooks",
   "displayName": "Compaction Hooks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "logo": "assets/logo.svg",
   "description": "Post-compaction recovery for Antigravity CLI: re-arms once-per-session hook latches, spills untruncated CHECKPOINT summaries to a WezTerm viewer pane, and provides statusline token telemetry.",
   "author": {

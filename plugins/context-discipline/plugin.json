@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "context-discipline",
   "displayName": "Context Discipline",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Token-conscious guardrails for Antigravity CLI: read-size clamping, tool output clamping, lean-reads + mdq rule, and /reuse hard freeze.",
   "logo": "assets/logo.svg",
   "author": {
