@@ -34,6 +34,7 @@ from viewer_render import (  # noqa: E402, F401
     CYAN,
     DIM,
     GREEN,
+    IMAGE_EXTS,
     IO_DIR,
     MAGENTA,
     MAX_DISK_RENDER_BYTES,
@@ -49,6 +50,7 @@ from viewer_render import (  # noqa: E402, F401
     RESET,
     SOURCE_RE,
     STATE_DIR,
+    THEME_MODE_FILE,
     TOOL_OUTPUT_DIR,
     UNDERLINE,
     WEZTERM_THEME_FILE,
@@ -65,6 +67,7 @@ from viewer_render import (  # noqa: E402, F401
     _render_cmd_body,
     _render_code_with_bat,
     _render_edit_with_delta,
+    _render_image_with_chafa,
     _render_io_payload,
     _render_io_record_body,
     _render_io_record_entry,
@@ -77,6 +80,7 @@ from viewer_render import (  # noqa: E402, F401
     _should_render_full_write_from_disk,
     _theme_slug,
     _viewer_theme_is_dark,
+    active_stream_path_for_list,
     file_uri,
     find_stream_section_line,
     format_url_label,
@@ -538,8 +542,8 @@ def watch_playlist(list_path: Path, origin_pane: int | None) -> int:
     sys.stdout.flush()
     ov_bin = _find_cli("ov") if sys.stdin.isatty() and not os.environ.get("AGY_VIEWER_NO_OV") else None
     if ov_bin:
-        stream_path = sync_stream_file(list_path)
-        cmd = _build_ov_cmd(ov_bin, stream_path)
+        sync_stream_file(list_path)
+        cmd = _build_ov_cmd(ov_bin, active_stream_path_for_list(list_path))
         os.execv(ov_bin, cmd)
     return _watch_playlist_fallback(list_path, origin_pane)
 

@@ -25,6 +25,7 @@ from viewer_render import (  # noqa: E402
     _find_cli,
     _hook,
     _safe_conv,
+    active_stream_path_for_list,
     sync_stream_file,
 )
 
@@ -397,6 +398,14 @@ def _close_panes_before_spawn(
     return panes
 
 
+def _pane_uses_active_stream(pane_state_path: Path) -> bool:
+    if not pane_state_path.is_file():
+        return False
+    with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError):
+        return bool(json.loads(pane_state_path.read_text(encoding="utf-8")).get("active_stream"))
+    return False
+
+
 def _ensure_viewer_pane(
     wez_bin: str,
     origin_id: int,
@@ -427,6 +436,12 @@ def _ensure_viewer_pane(
     if existing_id is not None and not refresh:
         return existing_id
 
+    list_path = state_dir / f"{key}.list"
+    if existing_id is not None and refresh and side is None and _pane_uses_active_stream(pane_state_path):
+        # Swap `.active.stream.ansi` atomically in place so `ov --follow-name` reloads with zero pane flicker.
+        sync_stream_file(list_path)
+        return existing_id
+
     resolved_target = _resolve_viewer_target(target)
     panes = _close_panes_before_spawn(
         wez_bin,
@@ -441,8 +456,8 @@ def _ensure_viewer_pane(
         panes=panes,
     )
 
-    list_path = state_dir / f"{key}.list"
-    stream_path = sync_stream_file(list_path)
+    sync_stream_file(list_path)
+    stream_path = active_stream_path_for_list(list_path)
     cmd = _build_viewer_cmd(
         wez_bin=wez_bin,
         origin_id=origin_id,
@@ -462,7 +477,7 @@ def _ensure_viewer_pane(
         return None
 
     pane_state_path.write_text(
-        json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id}),
+        json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id, "active_stream": True}),
         encoding="utf-8",
     )
     if resolved_target == "pane":

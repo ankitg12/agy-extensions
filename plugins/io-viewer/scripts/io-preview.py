@@ -19,8 +19,12 @@ STREAM_MAX_BYTES = 4 * 1024 * 1024
 JSONL_DIR_PATH = Path("/tmp/agy-io")
 JSONL_MAX_BYTES = 8 * 1024 * 1024
 
+IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    ".tif", ".tiff", ".heic", ".heif", ".svg", ".ico", ".avif",
+}
+
 BINARY_EXTS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
     ".pdf", ".mp3", ".wav", ".ogg", ".m4a", ".mp4", ".webm", ".mov",
 }
 
@@ -137,7 +141,21 @@ def stringify_result(val) -> str:
 
 def read_slice(path: str, start_line: int | None, end_line: int | None, fallback_lines: int) -> dict | None:
     p = Path(path)
-    if p.suffix.lower() in BINARY_EXTS or not p.is_file():
+    if not p.is_file():
+        return None
+    suffix = p.suffix.lower()
+    if suffix in IMAGE_EXTS:
+        try:
+            size_bytes = p.stat().st_size
+        except OSError:
+            return None
+        return {
+            "kind": "image",
+            "path": path,
+            "ext": suffix.lstrip(".").upper(),
+            "size_bytes": size_bytes,
+        }
+    if suffix in BINARY_EXTS:
         return None
     try:
         raw_bytes = p.read_bytes()
@@ -221,6 +239,13 @@ def render_ansi(entry: dict, cfg: dict) -> str:
     ts = time.strftime("%H:%M:%S")
     kind = entry.get("kind")
     rule = f"{DIM}{'─' * 72}{RESET}"
+
+    if kind == "image":
+        spath = short_path(str(entry.get("path", "")))
+        ext = str(entry.get("ext") or Path(spath).suffix.lstrip(".")).upper() or "IMG"
+        kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
+        hdr = f"{DIM}{ts}{RESET} {BOLD}{MAGENTA}[IMAGE]{RESET} {BOLD}{spath}{RESET} {DIM}({ext} · {kb} KB){RESET}"
+        return f"\n{rule}\n{hdr}\n"
 
     if kind == "read":
         spath = short_path(str(entry.get("path", "")))
@@ -337,7 +362,12 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
     summary = ""
     body = ""
 
-    if kind == "read":
+    if kind == "image":
+        ext = str(entry.get("ext") or Path(path).suffix.lstrip(".")).upper() or "IMG"
+        kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
+        summary = f"{ext} · {kb} KB"
+        body = path
+    elif kind == "read":
         start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
         summary = f"L{start}-L{end} of {total}" if end >= start and total > 0 else f"empty ({total}L)"
         lines = str(entry.get("content", "")).splitlines()
@@ -478,6 +508,11 @@ def render_md_entry(entry: dict, cfg: dict) -> str:
     path = str(entry.get("path", ""))
     lang = EXT_LANG.get(Path(path).suffix.lower(), "")
 
+    if kind == "image":
+        ext = str(entry.get("ext") or Path(path).suffix.lstrip(".")).upper() or "IMG"
+        kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
+        return f"**Image** `{short_path(path)}` ({ext} · {kb} KB)"
+
     if kind == "read":
         content = str(entry.get("content", ""))
         start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
@@ -570,6 +605,7 @@ def _maybe_notify_viewer(rec: dict | None, conv_id: str, cfg: dict) -> None:
         "write": ("wezterm_popup_writes", True),
         "edit": ("wezterm_popup_edits", False),
         "read": ("wezterm_popup_reads", False),
+        "image": ("wezterm_popup_reads", True),
         "cmd": ("wezterm_popup_cmds", False),
     }
     flag = popup_flags.get(kind)

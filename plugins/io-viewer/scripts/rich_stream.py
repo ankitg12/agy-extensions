@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 from pathlib import Path
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 from rich import box
 from rich.console import Console
@@ -16,6 +21,7 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.syntax import Syntax
 from rich.text import Text
+from viewer_render import _viewer_theme_is_dark
 
 EXT_LEXER = {
     ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "jsx",
@@ -25,6 +31,10 @@ EXT_LEXER = {
     ".html": "html", ".css": "css", ".sql": "sql", ".xml": "xml",
 }
 _LINE_PREFIX_RE = re.compile(r"^\s*(\d+)\s*\|\s?(.*)$")
+
+
+def _syntax_theme() -> str:
+    return "ansi_dark" if _viewer_theme_is_dark() else "ansi_light"
 
 
 def _lexer_for(target: str) -> str:
@@ -110,12 +120,12 @@ def _render_code_kind(console: Console, rec: dict, ts: str, sid: str, body: str,
         console.print(Rule(f"[bold {color}]{badge}[/] [bold]{_esc(target)}[/] [dim]({_esc(summary)}) {ts} \\[{_esc(sid)}][/]", style=color, align="left"))
         if body:
             code, start_line = _strip_numbered_lines(body)
-            console.print(Syntax(code, _lexer_for(target), theme="ansi_dark", line_numbers=True, start_line=start_line, word_wrap=word_wrap))
+            console.print(Syntax(code, _lexer_for(target), theme=_syntax_theme(), line_numbers=True, start_line=start_line, word_wrap=word_wrap))
         return True
     if kind == "edit":
         console.print(Rule(f"[bold yellow]EDIT[/] [bold]{_esc(target)}[/] [dim]({_esc(summary)}) {ts} \\[{_esc(sid)}][/]", style="yellow", align="left"))
         if body:
-            console.print(Syntax(body, "diff", theme="ansi_dark", word_wrap=word_wrap))
+            console.print(Syntax(body, "diff", theme=_syntax_theme(), word_wrap=word_wrap))
         return True
     return False
 
@@ -149,9 +159,9 @@ def render_record(
         console.print(Rule(f"[bold yellow]{_esc(tool)}[/] [dim]{ts} \\[{_esc(sid)}] ({_esc(summary)})[/]", style="yellow", align="left"))
         txt = body or target
         if tool == "CALL:run_command" and txt:
-            console.print(Syntax(txt, "bash", theme="ansi_dark", word_wrap=word_wrap))
+            console.print(Syntax(txt, "bash", theme=_syntax_theme(), word_wrap=word_wrap))
         elif txt.startswith(("{", "[")):
-            console.print(Syntax(txt, "json", theme="ansi_dark", word_wrap=word_wrap))
+            console.print(Syntax(txt, "json", theme=_syntax_theme(), word_wrap=word_wrap))
         elif txt:
             console.print(Text(txt, style="yellow", overflow=overflow))
         return
@@ -162,7 +172,7 @@ def render_record(
         console.print(Rule(f"[bold {color}]{badge}[/] [dim]{ts} \\[{_esc(sid)}] ({_esc(summary)})[/]", style=color, align="left"))
         cmd_block, out_block = _split_cmd_body(body)
         if cmd_block:
-            console.print(Syntax(cmd_block, "bash", theme="ansi_dark", word_wrap=word_wrap))
+            console.print(Syntax(cmd_block, "bash", theme=_syntax_theme(), word_wrap=word_wrap))
         if out_block:
             console.print(Text(out_block, style="red" if is_err else "", overflow=overflow))
         return

@@ -22,10 +22,16 @@ from urllib.parse import quote, urlsplit
 STATE_DIR = Path("/tmp/agy-viewer")
 IO_DIR = Path("/tmp/agy-io")
 TOOL_OUTPUT_DIR = Path("/tmp/agy-tool-outputs")
+THEME_MODE_FILE = Path.home() / ".config/theme/mode"
 WEZTERM_THEME_FILE = Path("/tmp/wezterm-theme")
 OMP_THEME_FILE = Path.home() / ".omp/agent/current-theme"
 OV_SECTION_DELIMITER = "^━━━"
 MAX_DISK_RENDER_BYTES = 512 * 1024
+MAX_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024
+IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    ".tif", ".tiff", ".heic", ".heif", ".svg", ".ico", ".avif",
+}
 
 OSC8_START = "\033]8;;"
 OSC8_END = "\033\\"
@@ -49,7 +55,7 @@ BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
 CODE_RE = re.compile(r"`([^`]+)`")
 REDIRECT_HOST = "vertexaisearch.cloud.google.com"
 MAX_LABEL_LEN = 72
-_IO_KIND_STYLE = {"read": CYAN, "edit": YELLOW, "write": GREEN, "cmd": MAGENTA}
+_IO_KIND_STYLE = {"read": CYAN, "edit": YELLOW, "write": GREEN, "cmd": MAGENTA, "image": MAGENTA}
 
 
 def _hook(name: str, default: Any) -> Any:
@@ -277,6 +283,11 @@ def _viewer_theme_is_dark() -> bool:
     env = os.environ.get("AGY_VIEWER_THEME", "").strip().lower()
     if env:
         return env == "dark" or "dark" in env
+    mode_file: Path = _hook("THEME_MODE_FILE", THEME_MODE_FILE)
+    with contextlib.suppress(OSError):
+        mode = mode_file.read_text(encoding="utf-8").strip().lower()
+        if mode in ("dark", "light"):
+            return mode == "dark"
     theme_file: Path = _hook("WEZTERM_THEME_FILE", WEZTERM_THEME_FILE)
     with contextlib.suppress(OSError):
         return theme_file.read_text(encoding="utf-8").strip().lower() == "dark"
@@ -427,8 +438,50 @@ def _render_plain_code_body(src_path: Path, rec: dict, body: str) -> list[str]:
     return out
 
 
+def _render_image_with_chafa(src_path: Path) -> str | None:
+    if not src_path.is_file():
+        return None
+    with contextlib.suppress(OSError):
+        if src_path.stat().st_size > MAX_IMAGE_PREVIEW_BYTES:
+            return None
+    find_cli = _hook("_find_cli", _find_cli)
+    bg = "#1d2021" if _viewer_theme_is_dark() else "#fbf1c7"
+    if chafa_bin := find_cli("chafa"):
+        rendered = _run_formatter(
+            [
+                chafa_bin,
+                "-f",
+                "symbols",
+                "-c",
+                "full",
+                "--symbols",
+                "block+border+space",
+                "--bg",
+                bg,
+                "-s",
+                "76x28",
+                str(src_path),
+            ],
+            timeout=5.0,
+        )
+        if rendered is not None:
+            return rendered
+    if timg_bin := find_cli("timg"):
+        rendered = _run_formatter([timg_bin, "-p", "q", "-g", "76x28", str(src_path)], timeout=5.0)
+        if rendered is not None:
+            return rendered
+    if viu_bin := find_cli("viu"):
+        return _run_formatter([viu_bin, "-b", "-w", "76", str(src_path)], timeout=5.0)
+    return None
+
+
 def _render_io_record_body(kind: str, src_path: Path, rec: dict) -> list[str]:
     body = str(rec.get("body") or "")
+    if kind == "image" or (kind in ("read", "write") and src_path.suffix.lower() in IMAGE_EXTS):
+        rendered = _render_image_with_chafa(src_path)
+        if rendered is not None:
+            return rendered.splitlines()
+        return [f"{DIM}[image preview unavailable for {src_path.name}; Cmd+Click link above to open]{RESET}"]
     if kind == "edit":
         rendered = _render_edit_with_delta(src_path, body)
         return rendered.splitlines() if rendered is not None else _render_plain_edit_body(body)
@@ -451,7 +504,8 @@ def _format_io_header(
 ) -> list[str]:
     ts = time.strftime("%H:%M:%S")
     has_src_file = bool(src_str)
-    open_label = "Open in VS Code" if has_src_file else "Open raw JSON"
+    is_image = has_src_file and src_path.suffix.lower() in IMAGE_EXTS
+    open_label = "Open image" if is_image else ("Open in VS Code" if has_src_file else "Open raw JSON")
     open_link = osc8(file_uri(src_path, line_num), open_label, style=f"{GREEN}{UNDERLINE}")
     short_path = src_str.replace(str(Path.home()), "~", 1) if src_str else io_path.name
     compact_name = src_path.name if has_src_file else str(data.get("title") or io_path.name)
@@ -488,7 +542,7 @@ def _render_io_record_entry(
     rec_ts = str(rec.get("ts") or "")
     rec_time = rec_ts[11:19] if len(rec_ts) >= 19 else rec_ts
     rec_start = rec.get("start") if isinstance(rec.get("start"), int) else None
-    badge_text = f"[{kind.upper()}]" if kind in ("read", "edit", "write", "cmd") else f"[{tool_name}]"
+    badge_text = f"[{kind.upper()}]" if kind in ("read", "edit", "write", "cmd", "image") else f"[{tool_name}]"
     badge = (
         osc8(file_uri(src_path, rec_start or line_num), badge_text, style=f"{BOLD}{color}")
         if has_src_file
@@ -610,6 +664,33 @@ def stream_paths_for_list(list_path: Path, theme_slug: str | None = None) -> tup
     )
 
 
+def active_stream_path_for_list(list_path: Path) -> Path:
+    """Theme-agnostic active stream tailed by `ov --follow-name` so theme flips swap in place."""
+    return list_path.with_name(f"{list_path.stem}.active.stream.ansi")
+
+
+def _mirror_active_stream(list_path: Path, stream_path: Path, slug: str, delta: str) -> Path:
+    active_path = active_stream_path_for_list(list_path)
+    theme_marker = list_path.with_name(f"{list_path.stem}.active.theme")
+    current_slug = ""
+    with contextlib.suppress(OSError):
+        current_slug = theme_marker.read_text(encoding="utf-8").strip()
+    if active_path.is_file() and current_slug == slug:
+        if delta:
+            with active_path.open("a", encoding="utf-8") as af:
+                af.write(delta)
+                af.flush()
+        return active_path
+    active_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_active = active_path.with_suffix(f".{os.getpid()}.tmp")
+    raw = stream_path.read_bytes() if stream_path.is_file() else b""
+    tmp_active.write_bytes(raw)
+    os.replace(tmp_active, active_path)
+    with contextlib.suppress(OSError):
+        theme_marker.write_text(f"{slug}\n", encoding="utf-8")
+    return active_path
+
+
 def _extract_section_meta(entry_path: Path, index: int, line_num: int) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "index": index,
@@ -665,8 +746,9 @@ def _render_entries_batch(
 
 
 def sync_stream_file(list_path: Path) -> Path:
-    """Append any unrendered playlist entries to `<stem>.<theme>.stream.ansi` and update its section index."""
-    stream_path, idx_path = stream_paths_for_list(list_path)
+    """Append any unrendered playlist entries to `<stem>.<theme>.stream.ansi` and mirror to `.active.stream.ansi`."""
+    slug = _theme_slug()
+    stream_path, idx_path = stream_paths_for_list(list_path, theme_slug=slug)
     entries = (
         [
             line.strip()
@@ -684,6 +766,7 @@ def sync_stream_file(list_path: Path) -> Path:
         stream_path.write_text("", encoding="utf-8")
 
     if done >= len(entries):
+        _mirror_active_stream(list_path, stream_path, slug, "")
         return stream_path
 
     render_fn: Callable[[Path, int], str] = _hook("render_search_markdown", render_search_markdown)
@@ -697,8 +780,9 @@ def sync_stream_file(list_path: Path) -> Path:
         cur_lines += chunk.count("\n")
         normalized.append(chunk)
 
+    delta = "".join(normalized)
     with stream_path.open("a", encoding="utf-8") as sf:
-        sf.write("".join(normalized))
+        sf.write(delta)
         sf.flush()
 
     tmp_idx = idx_path.with_suffix(f".{os.getpid()}.tmp")
@@ -707,6 +791,7 @@ def sync_stream_file(list_path: Path) -> Path:
         encoding="utf-8",
     )
     os.replace(tmp_idx, idx_path)
+    _mirror_active_stream(list_path, stream_path, slug, delta)
     return stream_path
 
 
