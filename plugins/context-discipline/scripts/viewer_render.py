@@ -23,6 +23,7 @@ STATE_DIR = Path("/tmp/agy-viewer")
 IO_DIR = Path("/tmp/agy-io")
 TOOL_OUTPUT_DIR = Path("/tmp/agy-tool-outputs")
 WEZTERM_THEME_FILE = Path("/tmp/wezterm-theme")
+OMP_THEME_FILE = Path.home() / ".omp/agent/current-theme"
 OV_SECTION_DELIMITER = "^━━━"
 MAX_DISK_RENDER_BYTES = 512 * 1024
 
@@ -279,6 +280,9 @@ def _viewer_theme_is_dark() -> bool:
     theme_file: Path = _hook("WEZTERM_THEME_FILE", WEZTERM_THEME_FILE)
     with contextlib.suppress(OSError):
         return theme_file.read_text(encoding="utf-8").strip().lower() == "dark"
+    omp_theme_file: Path = _hook("OMP_THEME_FILE", OMP_THEME_FILE)
+    with contextlib.suppress(OSError):
+        return omp_theme_file.read_text(encoding="utf-8").strip().lower().startswith("dark")
     return False
 
 

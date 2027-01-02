@@ -39,6 +39,7 @@ from viewer_render import (  # noqa: E402, F401
     MAX_DISK_RENDER_BYTES,
     MAX_LABEL_LEN,
     MD_LINK_RE,
+    OMP_THEME_FILE,
     OSC8_END,
     OSC8_START,
     OV_SECTION_DELIMITER,
