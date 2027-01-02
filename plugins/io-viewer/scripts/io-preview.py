@@ -235,16 +235,34 @@ def _render_ansi_edit(entry: dict, cfg: dict, ts: str, rule: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def _image_summary(entry: dict, path: str) -> str:
+    ext = str(entry.get("ext") or Path(path).suffix.lstrip(".")).upper() or "IMG"
+    kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
+    return f"{ext} · {kb} KB"
+
+
+def _render_ansi_write(entry: dict, cfg: dict, ts: str, rule: str) -> str:
+    spath = short_path(str(entry.get("path", "")))
+    verb = "APPEND" if entry.get("append") else ("OVERWRITE" if entry.get("overwrite") else "CREATE")
+    lines = str(entry.get("content", "")).splitlines()
+    cap = cfg["max_write_lines"]
+    truncated = cap > 0 and len(lines) > cap
+    shown = lines[:cap] if truncated else lines
+    hdr = f"{DIM}{ts}{RESET} {BOLD}{GREEN}[{verb}]{RESET} {BOLD}{spath}{RESET} {DIM}({len(lines)} lines){RESET}"
+    body = [f"{DIM}{i:>4}│{RESET} {line}" for i, line in enumerate(shown, 1)]
+    if truncated:
+        body.append(f"{DIM}   … (+{len(lines) - cap} more lines){RESET}")
+    return f"\n{rule}\n{hdr}\n" + "\n".join(body) + "\n"
+
+
 def render_ansi(entry: dict, cfg: dict) -> str:
     ts = time.strftime("%H:%M:%S")
     kind = entry.get("kind")
     rule = f"{DIM}{'─' * 72}{RESET}"
 
     if kind == "image":
-        spath = short_path(str(entry.get("path", "")))
-        ext = str(entry.get("ext") or Path(spath).suffix.lstrip(".")).upper() or "IMG"
-        kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
-        hdr = f"{DIM}{ts}{RESET} {BOLD}{MAGENTA}[IMAGE]{RESET} {BOLD}{spath}{RESET} {DIM}({ext} · {kb} KB){RESET}"
+        path = str(entry.get("path", ""))
+        hdr = f"{DIM}{ts}{RESET} {BOLD}{MAGENTA}[IMAGE]{RESET} {BOLD}{short_path(path)}{RESET} {DIM}({_image_summary(entry, path)}){RESET}"
         return f"\n{rule}\n{hdr}\n"
 
     if kind == "read":
@@ -265,17 +283,7 @@ def render_ansi(entry: dict, cfg: dict) -> str:
         return _render_ansi_edit(entry, cfg, ts, rule)
 
     if kind == "write":
-        spath = short_path(str(entry.get("path", "")))
-        verb = "APPEND" if entry.get("append") else ("OVERWRITE" if entry.get("overwrite") else "CREATE")
-        lines = str(entry.get("content", "")).splitlines()
-        cap = cfg["max_write_lines"]
-        truncated = cap > 0 and len(lines) > cap
-        shown = lines[:cap] if truncated else lines
-        hdr = f"{DIM}{ts}{RESET} {BOLD}{GREEN}[{verb}]{RESET} {BOLD}{spath}{RESET} {DIM}({len(lines)} lines){RESET}"
-        body = [f"{DIM}{i:>4}│{RESET} {line}" for i, line in enumerate(shown, 1)]
-        if truncated:
-            body.append(f"{DIM}   … (+{len(lines) - cap} more lines){RESET}")
-        return f"\n{rule}\n{hdr}\n" + "\n".join(body) + "\n"
+        return _render_ansi_write(entry, cfg, ts, rule)
 
     if kind == "cmd":
         summary = entry.get("summary") or ""
@@ -352,6 +360,14 @@ def _jsonl_generic_parts(entry: dict, cfg: dict) -> tuple[str, str, str]:
     return target, summary, "\n".join(body_parts)
 
 
+def _jsonl_write_parts(entry: dict, cfg: dict) -> tuple[str, str]:
+    mode = "APPEND" if entry.get("append") else ("OVERWRITE" if entry.get("overwrite") else "CREATE")
+    lines = str(entry.get("content", "")).splitlines()
+    cap = cfg["max_write_lines"]
+    shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
+    return f"{mode} {len(lines)}L", "\n".join(f"{i + 1:>4} | {ln}" for i, ln in enumerate(shown))
+
+
 def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: str) -> dict:
     kind = entry.get("kind")
     path = str(entry.get("path", ""))
@@ -363,10 +379,7 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
     body = ""
 
     if kind == "image":
-        ext = str(entry.get("ext") or Path(path).suffix.lstrip(".")).upper() or "IMG"
-        kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
-        summary = f"{ext} · {kb} KB"
-        body = path
+        summary, body = _image_summary(entry, path), path
     elif kind == "read":
         start, end, total = int(entry.get("start", 1)), int(entry.get("end", 0)), int(entry.get("total", 0))
         summary = f"L{start}-L{end} of {total}" if end >= start and total > 0 else f"empty ({total}L)"
@@ -375,12 +388,7 @@ def to_jsonl_record(entry: dict, cfg: dict, conv_id: str, step_idx, tool_name: s
         shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
         body = "\n".join(f"{start + i:>4} | {ln}" for i, ln in enumerate(shown))
     elif kind == "write":
-        mode = "APPEND" if entry.get("append") else ("OVERWRITE" if entry.get("overwrite") else "CREATE")
-        lines = str(entry.get("content", "")).splitlines()
-        summary = f"{mode} {len(lines)}L"
-        cap = cfg["max_write_lines"]
-        shown = lines[:cap] if cap > 0 and len(lines) > cap else lines
-        body = "\n".join(f"{i + 1:>4} | {ln}" for i, ln in enumerate(shown))
+        summary, body = _jsonl_write_parts(entry, cfg)
     elif kind == "edit":
         hunks = entry.get("edits") or []
         summary = f"{len(hunks)} hunk{'s' if len(hunks) != 1 else ''}"
@@ -503,15 +511,25 @@ def _sync_transcript_best_effort(conv_id: str, cfg: dict) -> None:
         pass
 
 
+def _render_md_write(entry: dict, cfg: dict, path: str, lang: str) -> str:
+    content = str(entry.get("content", ""))
+    verb = "Appended" if entry.get("append") else ("Overwrote" if entry.get("overwrite") else "Created")
+    lines = content.splitlines()
+    cap = cfg["max_write_lines"]
+    truncated = cap > 0 and len(lines) > cap
+    shown = "\n".join(lines[:cap]) if truncated else content.rstrip("\n")
+    fence = pick_fence(shown)
+    body = f"**{verb}** `{short_path(path)}` ({len(lines)} line{'s' if len(lines) != 1 else ''})\n{fence}{lang}\n{shown}\n{fence}"
+    return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
+
+
 def render_md_entry(entry: dict, cfg: dict) -> str:
     kind = entry.get("kind")
     path = str(entry.get("path", ""))
     lang = EXT_LANG.get(Path(path).suffix.lower(), "")
 
     if kind == "image":
-        ext = str(entry.get("ext") or Path(path).suffix.lstrip(".")).upper() or "IMG"
-        kb = max(1, round(int(entry.get("size_bytes", 0)) / 1024))
-        return f"**Image** `{short_path(path)}` ({ext} · {kb} KB)"
+        return f"**Image** `{short_path(path)}` ({_image_summary(entry, path)})"
 
     if kind == "read":
         content = str(entry.get("content", ""))
@@ -539,15 +557,7 @@ def render_md_entry(entry: dict, cfg: dict) -> str:
         return body + (f"\n*… (+{len(diff_lines) - cap} more lines)*" if truncated else "")
 
     if kind == "write":
-        content = str(entry.get("content", ""))
-        verb = "Appended" if entry.get("append") else ("Overwrote" if entry.get("overwrite") else "Created")
-        lines = content.splitlines()
-        cap = cfg["max_write_lines"]
-        truncated = cap > 0 and len(lines) > cap
-        shown = "\n".join(lines[:cap]) if truncated else content.rstrip("\n")
-        fence = pick_fence(shown)
-        body = f"**{verb}** `{short_path(path)}` ({len(lines)} line{'s' if len(lines) != 1 else ''})\n{fence}{lang}\n{shown}\n{fence}"
-        return body + (f"\n*… (+{len(lines) - cap} more lines)*" if truncated else "")
+        return _render_md_write(entry, cfg, path, lang)
 
     if kind == "tool" and entry.get("tool") == "search_web":
         raw_out = str(entry.get("output", "")).strip()

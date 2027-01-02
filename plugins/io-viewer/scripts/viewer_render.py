@@ -438,50 +438,21 @@ def _render_plain_code_body(src_path: Path, rec: dict, body: str) -> list[str]:
     return out
 
 
-def _render_image_with_chafa(src_path: Path) -> str | None:
-    if not src_path.is_file():
-        return None
+def _render_image_placeholder(src_path: Path) -> list[str]:
+    size_part = ""
     with contextlib.suppress(OSError):
-        if src_path.stat().st_size > MAX_IMAGE_PREVIEW_BYTES:
-            return None
-    find_cli = _hook("_find_cli", _find_cli)
-    bg = "#1d2021" if _viewer_theme_is_dark() else "#fbf1c7"
-    if chafa_bin := find_cli("chafa"):
-        rendered = _run_formatter(
-            [
-                chafa_bin,
-                "-f",
-                "symbols",
-                "-c",
-                "full",
-                "--symbols",
-                "block+border+space",
-                "--bg",
-                bg,
-                "-s",
-                "76x28",
-                str(src_path),
-            ],
-            timeout=5.0,
-        )
-        if rendered is not None:
-            return rendered
-    if timg_bin := find_cli("timg"):
-        rendered = _run_formatter([timg_bin, "-p", "q", "-g", "76x28", str(src_path)], timeout=5.0)
-        if rendered is not None:
-            return rendered
-    if viu_bin := find_cli("viu"):
-        return _run_formatter([viu_bin, "-b", "-w", "76", str(src_path)], timeout=5.0)
-    return None
+        if src_path.is_file():
+            size_part = f" ({max(1, round(src_path.stat().st_size / 1024))} KB)"
+    return [
+        f"{DIM}Native WezTerm image preview opened below for {src_path.name}{size_part}.{RESET}",
+        f"{DIM}Press o in the image pane (or Cmd+Click \"Open image\" above) to open full-res in Preview.{RESET}",
+    ]
 
 
 def _render_io_record_body(kind: str, src_path: Path, rec: dict) -> list[str]:
     body = str(rec.get("body") or "")
     if kind == "image" or (kind in ("read", "write") and src_path.suffix.lower() in IMAGE_EXTS):
-        rendered = _render_image_with_chafa(src_path)
-        if rendered is not None:
-            return rendered.splitlines()
-        return [f"{DIM}[image preview unavailable for {src_path.name}; Cmd+Click link above to open]{RESET}"]
+        return _render_image_placeholder(src_path)
     if kind == "edit":
         rendered = _render_edit_with_delta(src_path, body)
         return rendered.splitlines() if rendered is not None else _render_plain_edit_body(body)

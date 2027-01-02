@@ -67,7 +67,7 @@ from viewer_render import (  # noqa: E402, F401
     _render_cmd_body,
     _render_code_with_bat,
     _render_edit_with_delta,
-    _render_image_with_chafa,
+    _render_image_placeholder,
     _render_io_payload,
     _render_io_record_body,
     _render_io_record_entry,
@@ -119,6 +119,7 @@ from viewer_wezterm import (  # noqa: E402, F401
     _wezterm_list,
     choose_split_args,
     close_viewer,
+    ensure_image_pane,
     ensure_session_viewer,
     find_live_viewer_pane,
     flip_viewer_side,
@@ -192,9 +193,18 @@ def notify_io_record(
     kind = str(rec.get("kind") or "io").lower()
     out_path = out_dir / f"{_safe_conv(conv_id)[:8]}-{kind}-{int(time.time() * 1000)}.io.json"
     out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    return notify_search_result(
+    pane_id = notify_search_result(
         out_path, conv_id, origin_pane=str(origin_id), state_dir=state_dir, target=target
     )
+    if rec_path and (kind == "image" or Path(rec_path).suffix.lower() in IMAGE_EXTS):
+        ensure_image_pane(
+            Path(rec_path),
+            conv_id,
+            origin_pane=str(origin_id),
+            state_dir=state_dir,
+            script_path=str(Path(__file__).resolve()),
+        )
+    return pane_id
 
 
 def _record_realpath(rec: dict) -> str:
@@ -241,7 +251,7 @@ def _try_jump_live_viewer(
 def _match_io_records(records: list[dict], target_path: str, line: int | None) -> list[dict]:
     target_real = os.path.realpath(os.path.expanduser(target_path))
     target_name = os.path.basename(target_real)
-    io_recs = [r for r in records if r.get("kind") in ("read", "edit", "write")]
+    io_recs = [r for r in records if r.get("kind") in ("read", "edit", "write", "image")]
     exact = [r for r in io_recs if _record_realpath(r) == target_real]
     matched = exact
     if not matched and target_name:
@@ -292,10 +302,18 @@ def show_io_for_path(
         pane_id,
         conv_id,
         state_dir,
-        kinds={"read", "edit", "write"},
+        kinds={"read", "edit", "write", "image"},
         path=resolved_src,
         line=open_line,
     ):
+        if Path(resolved_src).suffix.lower() in IMAGE_EXTS:
+            ensure_image_pane(
+                Path(resolved_src),
+                conv_id,
+                origin_pane=pane_id,
+                state_dir=state_dir,
+                script_path=str(Path(__file__).resolve()),
+            )
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -305,6 +323,14 @@ def show_io_for_path(
         encoding="utf-8",
     )
     pane = notify_search_result(out_path, conv_id, origin_pane=pane_id, state_dir=state_dir)
+    if Path(resolved_src).suffix.lower() in IMAGE_EXTS:
+        ensure_image_pane(
+            Path(resolved_src),
+            conv_id,
+            origin_pane=pane_id,
+            state_dir=state_dir,
+            script_path=str(Path(__file__).resolve()),
+        )
     return 0 if pane is not None else 2
 
 
@@ -537,6 +563,81 @@ def _watch_playlist_fallback(list_path: Path, origin_pane: int | None) -> int:
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
 
 
+def _draw_native_image(wez_bin: str | None, img_path: Path) -> None:
+    sys.stdout.write("\033[2J\033[H")
+    kb = 0
+    with contextlib.suppress(OSError):
+        kb = max(1, round(img_path.stat().st_size / 1024))
+    sys.stdout.write(
+        f"{DIM}━━━{RESET} {BOLD}{MAGENTA}Image Preview{RESET} {BOLD}{img_path.name}{RESET} "
+        f"{DIM}({kb} KB · o open · q close){RESET}\n"
+    )
+    sys.stdout.flush()
+    if wez_bin and img_path.is_file():
+        subprocess.run(
+            [wez_bin, "imgcat", "--width", "100%", "--height", "90%", str(img_path)],
+            check=False,
+        )
+    else:
+        sys.stdout.write(f"{img_path}\n")
+        sys.stdout.flush()
+
+
+def _read_image_pointer(state_path: Path) -> tuple[float, Path | None]:
+    if not state_path.is_file():
+        return 0.0, None
+    with contextlib.suppress(OSError):
+        mtime = state_path.stat().st_mtime
+        raw = state_path.read_text(encoding="utf-8").strip()
+        return mtime, (Path(raw) if raw else None)
+    return 0.0, None
+
+
+def _handle_image_key(ch: bytes, current_img: Path | None) -> bool:
+    if ch in (b"q", b"Q", b"\x03", b"\x04"):
+        return True
+    if ch in (b"o", b"O") and current_img and current_img.is_file():
+        opener = shutil.which("open") or shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen([opener, str(current_img)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return False
+
+
+def watch_image(image_state_path: Path, origin_pane: int | None) -> int:
+    sys.stdout.write("\033]2;agy image\007")
+    sys.stdout.flush()
+    wez_bin = _wezterm_bin()
+    last_mtime = -1.0
+    current_img: Path | None = None
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+    old_tty = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
+    ticks = 0
+    try:
+        if stdin_fd is not None:
+            tty.setcbreak(stdin_fd)
+        while True:
+            mtime, img = _read_image_pointer(image_state_path)
+            if img is not None and mtime != last_mtime:
+                last_mtime = mtime
+                current_img = img
+                _draw_native_image(wez_bin, img)
+            if stdin_fd is not None:
+                ready, _, _ = select.select([stdin_fd], [], [], 0.25)
+                if ready and _handle_image_key(os.read(stdin_fd, 8), current_img):
+                    return 0
+            else:
+                time.sleep(0.25)
+            ticks += 1
+            if ticks % 12 == 0 and not _origin_pane_alive(wez_bin, origin_pane):
+                return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if stdin_fd is not None and old_tty is not None:
+            with contextlib.suppress(Exception):
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+
+
 def watch_playlist(list_path: Path, origin_pane: int | None) -> int:
     sys.stdout.write("\033]2;agy viewer\007")
     sys.stdout.flush()
@@ -551,6 +652,7 @@ def watch_playlist(list_path: Path, origin_pane: int | None) -> int:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="WezTerm split-pane viewer for agy WebSearch, Compaction, IO, and tool calls.")
     parser.add_argument("--watch", type=Path, help="Playlist file of spilled .md/.io.json paths to watch.")
+    parser.add_argument("--watch-image", type=Path, help="Image pointer file to render natively via `wezterm imgcat`.")
     parser.add_argument("--origin-pane", type=int, default=None, help="Originating WezTerm pane ID.")
     parser.add_argument("--reopen", action="store_true", help="Reopen the saved live viewer split for --origin-pane.")
     parser.add_argument("--refresh", action="store_true", help="With --reopen, close any open viewer and respawn with current theme/side.")
@@ -608,6 +710,8 @@ def main() -> int:
     if args.notify is not None:
         notify_search_result(args.notify, args.conv or "session")
         return 0
+    if args.watch_image is not None:
+        return watch_image(args.watch_image, args.origin_pane)
     if args.watch is not None:
         return watch_playlist(args.watch, args.origin_pane)
     parser.print_help()

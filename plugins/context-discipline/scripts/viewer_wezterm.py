@@ -406,6 +406,37 @@ def _pane_uses_active_stream(pane_state_path: Path) -> bool:
     return False
 
 
+def _pane_window_id(panes: list[dict], pane_id: int | None) -> int | None:
+    if pane_id is None:
+        return None
+    for p in panes:
+        if p.get("pane_id") == pane_id and "window_id" in p:
+            return int(p["window_id"])
+    return None
+
+
+def _can_refresh_in_place(
+    panes: list[dict],
+    existing_id: int | None,
+    origin_id: int,
+    resolved_target: str,
+    pane_state_path: Path,
+    *,
+    refresh: bool,
+    side: str | None,
+) -> bool:
+    if existing_id is None or not refresh or side is not None or not _pane_uses_active_stream(pane_state_path):
+        return False
+    orig_win = _pane_window_id(panes, origin_id)
+    ex_win = _pane_window_id(panes, existing_id)
+    if orig_win is not None and ex_win is not None:
+        if resolved_target == "window" and ex_win == orig_win:
+            return False
+        if resolved_target == "pane" and ex_win != orig_win:
+            return False
+    return True
+
+
 def _ensure_viewer_pane(
     wez_bin: str,
     origin_id: int,
@@ -436,13 +467,21 @@ def _ensure_viewer_pane(
     if existing_id is not None and not refresh:
         return existing_id
 
+    resolved_target = _resolve_viewer_target(target)
     list_path = state_dir / f"{key}.list"
-    if existing_id is not None and refresh and side is None and _pane_uses_active_stream(pane_state_path):
+    if _can_refresh_in_place(
+        panes,
+        existing_id,
+        origin_id,
+        resolved_target,
+        pane_state_path,
+        refresh=refresh,
+        side=side,
+    ):
         # Swap `.active.stream.ansi` atomically in place so `ov --follow-name` reloads with zero pane flicker.
         sync_stream_file(list_path)
         return existing_id
 
-    resolved_target = _resolve_viewer_target(target)
     panes = _close_panes_before_spawn(
         wez_bin,
         existing_id=existing_id,
@@ -494,6 +533,97 @@ def _ensure_viewer_pane(
     return new_pane_id
 
 
+def _close_image_pane(
+    wez_bin: str,
+    conv_key: str,
+    live_ids: set[int],
+    origin_id: int,
+    state_dir: Path,
+) -> bool:
+    if not conv_key:
+        return False
+    img_pane_file = state_dir / f"{conv_key}.image.pane"
+    img_pane_id = _read_live_pane_id(img_pane_file, live_ids)
+    closed = False
+    if img_pane_id is not None and img_pane_id != origin_id:
+        _kill_pane(wez_bin, img_pane_id)
+        closed = True
+    with contextlib.suppress(OSError):
+        img_pane_file.unlink()
+    return closed
+
+
+def _write_image_pointer(image_state_path: Path, image_path: Path) -> None:
+    image_state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = image_state_path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(f"{image_path}\n", encoding="utf-8")
+    os.replace(tmp, image_state_path)
+
+
+def ensure_image_pane(
+    image_path: Path,
+    conv_id: str,
+    *,
+    origin_pane: str | None = None,
+    state_dir: Path = STATE_DIR,
+    script_path: str | None = None,
+) -> int | None:
+    """Open (or update in place) a native WezTerm `imgcat` pane below the IO viewer."""
+    origin_id = _resolve_origin_pane(origin_pane)
+    wez_bin = _hook("_wezterm_bin", _wezterm_bin)() if origin_id is not None else None
+    if origin_id is None or not wez_bin or not image_path.is_file():
+        return None
+    panes = _wezterm_list(wez_bin)
+    if panes is None:
+        return None
+    live_ids = {int(p["pane_id"]) for p in panes if "pane_id" in p}
+    if origin_id not in live_ids:
+        return None
+
+    key = _safe_conv(conv_id)
+    image_state_path = state_dir / f"{key}.image.path"
+    img_pane_file = state_dir / f"{key}.image.pane"
+    _write_image_pointer(image_state_path, image_path)
+
+    existing_img_id = _read_live_pane_id(img_pane_file, live_ids)
+    if existing_img_id is not None and existing_img_id != origin_id:
+        return existing_img_id
+
+    viewer_pane_id = _read_live_pane_id(state_dir / f"{key}.pane", live_ids)
+    anchor_id = viewer_pane_id if (viewer_pane_id is not None and viewer_pane_id != origin_id) else origin_id
+    split_flags = ["--bottom", "--percent", "35"] if anchor_id != origin_id else ["--right", "--percent", "45"]
+    watch_script = script_path or str(Path(__file__).resolve().with_name("agy_viewer.py"))
+    cmd = [
+        wez_bin,
+        "cli",
+        "split-pane",
+        "--pane-id",
+        str(anchor_id),
+        *split_flags,
+        "--",
+        sys.executable,
+        watch_script,
+        "--watch-image",
+        str(image_state_path),
+        "--origin-pane",
+        str(origin_id),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        new_pane_id = int(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        return None
+
+    img_pane_file.write_text(
+        json.dumps({"pane_id": new_pane_id, "origin_pane_id": origin_id}),
+        encoding="utf-8",
+    )
+    subprocess.run([wez_bin, "cli", "activate-pane", "--pane-id", str(origin_id)], timeout=1.5, check=False)
+    return new_pane_id
+
+
 def _close_viewer_unlocked(
     origin_id: int,
     origin_viewer_path: Path,
@@ -523,6 +653,8 @@ def _close_viewer_unlocked(
     closed = False
     if saved_pane_id in live_ids and saved_pane_id != origin_id:
         _kill_pane(wez_bin, saved_pane_id)
+        closed = True
+    if _close_image_pane(wez_bin, saved_conv_key, live_ids, origin_id, state_dir):
         closed = True
     with contextlib.suppress(OSError):
         origin_viewer_path.unlink()

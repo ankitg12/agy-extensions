@@ -9,10 +9,6 @@ import sys
 import time
 from pathlib import Path
 
-_HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
 from rich import box
 from rich.console import Console
 from rich.markdown import Markdown
@@ -21,7 +17,12 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.syntax import Syntax
 from rich.text import Text
-from viewer_render import _viewer_theme_is_dark
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from viewer_render import _viewer_theme_is_dark  # noqa: E402
 
 EXT_LEXER = {
     ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "jsx",
